@@ -7,6 +7,9 @@ export default defineConfig(({ mode }) => ({
 		name: "subhub",
 		compatibilityDate: "2026-12-21",
 		entrypoint,
+		// GitHub delivers webhooks to the workers.dev URL; previews would expose old versions with live secrets.
+		workersDev: true,
+		previewUrls: false,
 		observability: {
 			enabled: true,
 			traces: {
@@ -21,12 +24,12 @@ export default defineConfig(({ mode }) => ({
 		env: {
 			GITHUB_API_ORIGIN: bindings.text("https://api.github.com"),
 			// Basin Pipelines stream -> R2 Iceberg table (Basin Catalog).
-			// Replace streamId with the stream ID printed by `cf pipelines streams list` after provisioning.
+			// streamId is the ID (not the name) of `subhub_webhooks_stream_v1`, from `cf pipelines streams list`.
 			WEBHOOK_STREAM:
 				mode === "test"
 					? false
 					: bindings.pipeline<WebhookStreamRecord>({
-							streamId: "subhub_webhooks_stream_v1",
+							streamId: "3d020fc4c46840e6b8bd7f8df201fae6",
 						}),
 			// R2 overflow bucket only for rare >4.5 MB GitHub webhooks (Basin send() limit is 5 MB; GitHub max is 25 MB).
 			WEBHOOK_OVERFLOW: bindings.r2({ name: "subhub-webhooks-overflow" }),
