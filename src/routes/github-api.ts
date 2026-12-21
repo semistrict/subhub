@@ -15,11 +15,13 @@ import {
 import { callUpstreamGitHub } from "../lib/github.ts";
 import {
 	buildLinkHeader,
+	type CacheStatus,
 	githubErrorResponse,
 	githubJsonResponse,
 	githubRawJsonResponse,
 	jsonArrayBody,
 	parsePagination,
+	rewriteUpstreamLinkHeader,
 } from "../lib/pagination.ts";
 
 const SHA_PATTERN = /^[0-9a-f]{40}$/i;
@@ -46,9 +48,31 @@ async function resolveShaForRef(
 	return ref;
 }
 
+/** Statuses whose responses must have a null body. */
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
+function upstreamResponse(
+	upstream: { status: number; contentType: string; headers: Record<string, string>; body: string },
+	requestUrl: URL,
+	cacheStatus: CacheStatus,
+): Response {
+	const headers = new Headers(upstream.headers);
+	headers.set("x-subhub-cache", cacheStatus);
+	const link = headers.get("link");
+	if (link) {
+		headers.set("link", rewriteUpstreamLinkHeader(link, requestUrl));
+	}
+	if (NULL_BODY_STATUSES.has(upstream.status)) {
+		return new Response(null, { status: upstream.status, headers });
+	}
+	headers.set("content-type", upstream.contentType);
+	return new Response(upstream.body, { status: upstream.status, headers });
+}
+
 async function proxyWithEtagCache(params: {
 	env: Env;
 	request: Request;
+	url: URL;
 	repoStub: DurableObjectStub<import("../do/repo.do.ts").RepoDO>;
 	cacheKey: string;
 	upstreamPathWithQuery: string;
@@ -68,16 +92,10 @@ async function proxyWithEtagCache(params: {
 
 	if (upstream.notModified && cached) {
 		await params.repoStub.touchHttpCache(params.cacheKey);
-		return new Response(cached.body, {
-			status: cached.status,
-			headers: {
-				...cached.headers,
-				"content-type": cached.contentType,
-				"x-subhub-cache": "REVALIDATED",
-				"x-ratelimit-limit": "999999",
-				"x-ratelimit-remaining": "999999",
-			},
-		});
+		const response = upstreamResponse(cached, params.url, "REVALIDATED");
+		response.headers.set("x-ratelimit-limit", "999999");
+		response.headers.set("x-ratelimit-remaining", "999999");
+		return response;
 	}
 
 	if (upstream.ok) {
@@ -91,14 +109,7 @@ async function proxyWithEtagCache(params: {
 		});
 	}
 
-	return new Response(upstream.body, {
-		status: upstream.status,
-		headers: {
-			...upstream.headers,
-			"content-type": upstream.contentType,
-			"x-subhub-cache": upstream.ok ? "MISS" : "PROXY",
-		},
-	});
+	return upstreamResponse(upstream, params.url, upstream.ok ? "MISS" : "PROXY");
 }
 
 export async function handleGitHubApiRequest(
@@ -140,14 +151,15 @@ export async function handleGitHubApiRequest(
 		// Write-through proxy for all mutations
 		if (isWriteMethod(method)) {
 			const token = await repoStub.getCachedUpstreamToken();
-			const rawBody = method === "DELETE" ? undefined : await request.text();
+			// Some DELETE endpoints (assignees, requested reviewers, contents) take a JSON body too
+			const rawBody = await request.text();
 			const upstream = await callUpstreamGitHub({
 				origin: env.GITHUB_API_ORIGIN,
 				method,
 				pathWithQuery: `${url.pathname}${url.search}`,
 				token,
 				accept: request.headers.get("accept"),
-				body: rawBody,
+				body: rawBody || null,
 				contentType: request.headers.get("content-type"),
 			});
 			await repoStub.observeRateLimit(upstream.rateLimit);
@@ -156,14 +168,7 @@ export async function handleGitHubApiRequest(
 				await repoStub.applyWriteThrough(method, subPath, upstream.body);
 			}
 
-			return new Response(upstream.body, {
-				status: upstream.status,
-				headers: {
-					...upstream.headers,
-					"content-type": upstream.contentType,
-					"x-subhub-cache": "WRITE_THROUGH",
-				},
-			});
+			return upstreamResponse(upstream, url, "WRITE_THROUGH");
 		}
 
 		if (method !== "GET" && method !== "HEAD") {
@@ -495,6 +500,7 @@ export async function handleGitHubApiRequest(
 		return proxyWithEtagCache({
 			env,
 			request,
+			url,
 			repoStub,
 			cacheKey: `${subPath || "/"}${url.search}`,
 			upstreamPathWithQuery: `${url.pathname}${url.search}`,

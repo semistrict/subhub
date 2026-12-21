@@ -1,12 +1,12 @@
 import { DurableObject, exports } from "cloudflare:workers";
-import { and, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { drizzle, type DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import installationMigrations from "../../drizzle/installation/migrations.js";
 import * as schema from "../db/installation.schema.ts";
 import { repoCiDoName, repoDoName } from "../lib/auth.ts";
 import { buildApiKeyToken, sha256Hex, signGitHubAppJwt } from "../lib/crypto.ts";
-import { callUpstreamGitHub } from "../lib/github.ts";
+import { callUpstreamGitHub, normalizeRepositoryPayload } from "../lib/github.ts";
 import { type AnyRecord, asNumber, asRecord, asString, recordsIn } from "../lib/json.ts";
 import { backgroundPauseUntil } from "../lib/rate-limit.ts";
 import type {
@@ -68,25 +68,26 @@ export class InstallationDO extends DurableObject<Env> {
 		payloadJson?: string | null;
 	}): Promise<void> {
 		const now = Date.now();
+		// Most webhooks name the installation by ID alone; they must not erase its account details
+		const known = {
+			...(params.accountId != null && { accountId: params.accountId }),
+			...(params.accountLogin && { accountLogin: params.accountLogin.toLowerCase() }),
+			...(params.accountType && { accountType: params.accountType }),
+			...(params.payloadJson && { payloadJson: params.payloadJson }),
+		};
 		this.db
 			.insert(schema.installationMeta)
 			.values({
 				id: 1,
 				installationId: params.installationId,
-				accountId: params.accountId ?? null,
-				accountLogin: params.accountLogin?.toLowerCase() ?? null,
-				accountType: params.accountType ?? null,
-				payloadJson: params.payloadJson ?? null,
+				...known,
 				updatedAt: now,
 			})
 			.onConflictDoUpdate({
 				target: schema.installationMeta.id,
 				set: {
 					installationId: params.installationId,
-					accountId: params.accountId ?? null,
-					accountLogin: params.accountLogin?.toLowerCase() ?? null,
-					accountType: params.accountType ?? null,
-					payloadJson: params.payloadJson ?? null,
+					...known,
 					updatedAt: now,
 				},
 			})
@@ -292,14 +293,28 @@ export class InstallationDO extends DurableObject<Env> {
 		}
 		const now = Date.now();
 		const isPrivate = repoPayload.private === true;
-		const defaultBranch = asString(repoPayload.default_branch);
 		const archived = repoPayload.archived === true;
+		const payloadJson = JSON.stringify(normalizeRepositoryPayload(repoPayload));
 
 		const existing = this.db
 			.select()
 			.from(schema.repositories)
 			.where(eq(schema.repositories.repoId, parsed.repoId))
 			.get();
+
+		// `installation` events list repos without their default branch
+		const defaultBranch = asString(repoPayload.default_branch) ?? existing?.defaultBranch ?? null;
+
+		// A name belongs to one repo at a time: drop whichever one (deleted or renamed) had it before
+		this.db
+			.delete(schema.repositories)
+			.where(
+				and(
+					eq(schema.repositories.fullName, parsed.fullName),
+					ne(schema.repositories.repoId, parsed.repoId),
+				),
+			)
+			.run();
 
 		// Preserve old full_name as a rename alias so stale URLs keep routing to the immutable repoId
 		if (existing && existing.fullName !== parsed.fullName) {
@@ -328,7 +343,7 @@ export class InstallationDO extends DurableObject<Env> {
 				defaultBranch,
 				archived,
 				removedAt: null,
-				payloadJson: JSON.stringify(repoPayload),
+				payloadJson,
 				updatedAt: now,
 			})
 			.onConflictDoUpdate({
@@ -341,7 +356,7 @@ export class InstallationDO extends DurableObject<Env> {
 					defaultBranch,
 					archived,
 					removedAt: null,
-					payloadJson: JSON.stringify(repoPayload),
+					payloadJson,
 					updatedAt: now,
 				},
 			})
@@ -488,7 +503,7 @@ export class InstallationDO extends DurableObject<Env> {
 				accountId: asNumber(account?.id),
 				accountLogin: asString(account?.login),
 				accountType: asString(account?.type),
-				payloadJson: installationObj ? JSON.stringify(installationObj) : null,
+				payloadJson: account ? JSON.stringify(installationObj) : null,
 			});
 		}
 
@@ -513,7 +528,7 @@ export class InstallationDO extends DurableObject<Env> {
 			}
 
 			if (action === "deleted") {
-				this.requestSync("stop");
+				this.requestSync("stop", this.activeRepoIds());
 				this.db
 					.update(schema.repositories)
 					.set({ removedAt: now, updatedAt: now })
@@ -524,16 +539,16 @@ export class InstallationDO extends DurableObject<Env> {
 					this.upsertRepositoryRecord(repo);
 				}
 				if (action === "suspend") {
-					this.requestSync("stop");
+					this.requestSync("stop", this.activeRepoIds());
 				} else {
-					this.requestSync("start");
+					this.requestSync("start", this.activeRepoIds());
 				}
 			}
 		} else if (event === "installation_repositories") {
 			for (const repo of recordsIn(payload.repositories_added)) {
 				const added = this.upsertRepositoryRecord(repo);
 				if (added) {
-					this.requestSync("start", added.repoId);
+					this.requestSync("start", [added.repoId]);
 				}
 			}
 			for (const repo of recordsIn(payload.repositories_removed)) {
@@ -585,14 +600,15 @@ export class InstallationDO extends DurableObject<Env> {
 						.run();
 				}
 			}
-		} else if (event === "organization" || event === "member") {
+		} else if (event === "organization") {
+			// Not `member`: that event is about a repository's collaborators, not who is in the org
 			const org = asRecord(payload.organization);
 			const membership = asRecord(payload.membership);
-			const user = asRecord(membership?.user) ?? asRecord(payload.member);
+			const user = asRecord(membership?.user);
 			const userId = asNumber(user?.id);
 			const orgLogin = asString(org?.login)?.toLowerCase();
 			if (user && userId !== null && orgLogin) {
-				if (action === "member_removed" || action === "removed") {
+				if (action === "member_removed") {
 					this.db.delete(schema.orgMembers).where(eq(schema.orgMembers.userId, userId)).run();
 				} else {
 					this.db
@@ -624,7 +640,7 @@ export class InstallationDO extends DurableObject<Env> {
 	}
 
 	private removeRepository(repoId: number, now: number): void {
-		this.requestSync("stop", repoId);
+		this.requestSync("stop", [repoId]);
 		this.db
 			.update(schema.repositories)
 			.set({ removedAt: now, updatedAt: now })
@@ -632,35 +648,59 @@ export class InstallationDO extends DurableObject<Env> {
 			.run();
 	}
 
-	/**
-	 * Queues a sync change for one repo, or for every repo the App can currently see. The outbox is
-	 * written with the webhook itself, so neither a crash nor a huge installation loses a repo.
-	 */
-	private requestSync(change: "start" | "stop", repoId?: number): void {
-		this.db
-			.update(schema.repositories)
-			.set({ pendingSync: change })
-			.where(
-				repoId === undefined
-					? isNull(schema.repositories.removedAt)
-					: eq(schema.repositories.repoId, repoId),
-			)
-			.run();
+	private activeRepoIds(): number[] {
+		return this.db
+			.select({ repoId: schema.repositories.repoId })
+			.from(schema.repositories)
+			.where(isNull(schema.repositories.removedAt))
+			.all()
+			.map((row) => row.repoId);
 	}
 
-	private pendingSyncRepos(limit: number): (typeof schema.repositories.$inferSelect)[] {
-		return this.db
-			.select()
-			.from(schema.repositories)
-			.where(isNotNull(schema.repositories.pendingSync))
-			.limit(limit)
-			.all();
+	/**
+	 * Queues a sync change per repo. The outbox is written with the webhook itself, so neither a
+	 * crash nor a huge installation loses a repo.
+	 */
+	private requestSync(change: "start" | "stop", repoIds: number[]): void {
+		for (const repoId of repoIds) {
+			this.db
+				.insert(schema.syncOutbox)
+				.values({ repoId, change })
+				.onConflictDoUpdate({ target: schema.syncOutbox.repoId, set: { change } })
+				.run();
+		}
 	}
 
 	private async scheduleSyncDispatch(delayMs = 0): Promise<void> {
-		if (this.pendingSyncRepos(1).length > 0) {
+		if (this.db.select().from(schema.syncOutbox).limit(1).get()) {
 			await this.ctx.storage.setAlarm(Date.now() + delayMs);
 		}
+	}
+
+	private async deliverSyncChange(
+		installationId: number,
+		{ repoId, change }: typeof schema.syncOutbox.$inferSelect,
+		delayMs: number,
+	): Promise<void> {
+		const repo = exports.RepoDO.getByName(repoDoName(installationId, repoId));
+		const ci = exports.RepoCiDO.getByName(repoCiDoName(installationId, repoId));
+		const known = this.db
+			.select()
+			.from(schema.repositories)
+			.where(eq(schema.repositories.repoId, repoId))
+			.get();
+		if (change === "stop") {
+			await Promise.all([repo.stopSync(), ci.stopSync()]);
+		} else if (known) {
+			const { owner, name, fullName, defaultBranch } = known;
+			const identity = { installationId, repoId, owner, name, fullName, defaultBranch };
+			await Promise.all([repo.startSync(identity, delayMs), ci.startSync(identity, delayMs)]);
+		}
+		// A webhook may have queued the opposite change meanwhile; leave that one pending.
+		this.db
+			.delete(schema.syncOutbox)
+			.where(and(eq(schema.syncOutbox.repoId, repoId), eq(schema.syncOutbox.change, change)))
+			.run();
 	}
 
 	/** Delivers queued sync changes to the repos' own objects, which then pace themselves. */
@@ -669,31 +709,11 @@ export class InstallationDO extends DurableObject<Env> {
 		if (installationId === undefined) {
 			return;
 		}
-		const batch = this.pendingSyncRepos(SYNC_DISPATCH_BATCH);
+		const batch = this.db.select().from(schema.syncOutbox).limit(SYNC_DISPATCH_BATCH).all();
 		const deliveries = await Promise.allSettled(
-			batch.map(async (row, position) => {
-				const repo = exports.RepoDO.getByName(repoDoName(installationId, row.repoId));
-				const ci = exports.RepoCiDO.getByName(repoCiDoName(installationId, row.repoId));
-				if (row.pendingSync === "stop") {
-					await Promise.all([repo.stopSync(), ci.stopSync()]);
-				} else {
-					const { repoId, owner, name, fullName, defaultBranch } = row;
-					const identity = { installationId, repoId, owner, name, fullName, defaultBranch };
-					const delayMs = (position + 1) * SYNC_START_SPACING_MS;
-					await Promise.all([repo.startSync(identity, delayMs), ci.startSync(identity, delayMs)]);
-				}
-				// A webhook may have queued the opposite change meanwhile; leave that one pending.
-				this.db
-					.update(schema.repositories)
-					.set({ pendingSync: null })
-					.where(
-						and(
-							eq(schema.repositories.repoId, row.repoId),
-							eq(schema.repositories.pendingSync, row.pendingSync!),
-						),
-					)
-					.run();
-			}),
+			batch.map((entry, position) =>
+				this.deliverSyncChange(installationId, entry, (position + 1) * SYNC_START_SPACING_MS),
+			),
 		);
 		const failed = deliveries.some(({ status }) => status === "rejected");
 		await this.scheduleSyncDispatch(

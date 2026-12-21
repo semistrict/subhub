@@ -1,7 +1,7 @@
 {
 	"version": "6",
 	"dialect": "sqlite",
-	"id": "7ac36787-04ba-4a18-977c-20c321f1c589",
+	"id": "a46bcf7e-c0c7-4c56-ae9f-0164608f09d5",
 	"prevId": "1097ace4-dd75-492f-8f5a-245c2830629b",
 	"tables": {
 		"api_keys": {
@@ -413,13 +413,6 @@
 					"notNull": false,
 					"autoincrement": false
 				},
-				"pending_sync": {
-					"name": "pending_sync",
-					"type": "text",
-					"primaryKey": false,
-					"notNull": false,
-					"autoincrement": false
-				},
 				"payload_json": {
 					"name": "payload_json",
 					"type": "text",
@@ -452,6 +445,30 @@
 					"isUnique": false
 				}
 			},
+			"foreignKeys": {},
+			"compositePrimaryKeys": {},
+			"uniqueConstraints": {},
+			"checkConstraints": {}
+		},
+		"sync_outbox": {
+			"name": "sync_outbox",
+			"columns": {
+				"repo_id": {
+					"name": "repo_id",
+					"type": "integer",
+					"primaryKey": true,
+					"notNull": true,
+					"autoincrement": false
+				},
+				"change": {
+					"name": "change",
+					"type": "text",
+					"primaryKey": false,
+					"notNull": true,
+					"autoincrement": false
+				}
+			},
+			"indexes": {},
 			"foreignKeys": {},
 			"compositePrimaryKeys": {},
 			"uniqueConstraints": {},

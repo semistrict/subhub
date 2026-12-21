@@ -1,3 +1,4 @@
+import { type AnyRecord, asNumber } from "./json.ts";
 import { type GitHubRateLimitInfo, parseRateLimit } from "./rate-limit.ts";
 
 export interface UpstreamGitHubResponse {
@@ -20,6 +21,18 @@ const FORWARDED_RESPONSE_HEADERS = [
 	"x-github-media-type",
 	"x-poll-interval",
 ];
+
+/** `push` payloads give repository timestamps as Unix seconds; the REST API always uses ISO 8601. */
+export function normalizeRepositoryPayload(repo: AnyRecord): AnyRecord {
+	const normalized = { ...repo };
+	for (const key of ["created_at", "updated_at", "pushed_at"]) {
+		const seconds = asNumber(repo[key]);
+		if (seconds !== null) {
+			normalized[key] = new Date(seconds * 1000).toISOString().replace(".000Z", "Z");
+		}
+	}
+	return normalized;
+}
 
 export async function callUpstreamGitHub(opts: {
 	origin: string;

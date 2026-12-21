@@ -7,7 +7,9 @@ import repoMigrations from "../../drizzle/repo/migrations.js";
 import * as schema from "../db/repo.schema.ts";
 import { RepoRows } from "../db/repo.rows.ts";
 import { type AnyRecord, asNumber, asRecord, asString } from "../lib/json.ts";
+import { normalizeRepositoryPayload } from "../lib/github.ts";
 import type { GitHubRateLimitInfo } from "../lib/rate-limit.ts";
+import { pickSharedIssueFields, resolveWriteThrough } from "../lib/write-through.ts";
 import { SyncEngine } from "../sync/engine.ts";
 import { repoPhases } from "../sync/repo-phases.ts";
 import { RepoUpstream, type SyncStateStore } from "../sync/repo-upstream.ts";
@@ -149,7 +151,7 @@ export class RepoDO extends DurableObject<Env> {
 					name,
 					fullName,
 					defaultBranch: asString(repoObj.default_branch),
-					payloadJson: JSON.stringify(repoObj),
+					payloadJson: JSON.stringify(normalizeRepositoryPayload(repoObj)),
 				});
 			}
 		}
@@ -160,6 +162,10 @@ export class RepoDO extends DurableObject<Env> {
 				const num = asNumber(issue.number);
 				if (action === "deleted" && num !== null) {
 					this.db.delete(schema.issues).where(eq(schema.issues.number, num)).run();
+					this.db
+						.delete(schema.issueComments)
+						.where(eq(schema.issueComments.issueNumber, num))
+						.run();
 				} else {
 					this.rows.upsertIssue(issue);
 				}
@@ -174,10 +180,7 @@ export class RepoDO extends DurableObject<Env> {
 			if (comment && issueNumber !== null) {
 				const commentId = asNumber(comment.id);
 				if (action === "deleted" && commentId !== null) {
-					this.db
-						.delete(schema.issueComments)
-						.where(eq(schema.issueComments.commentId, commentId))
-						.run();
+					this.deleteIssueComment(commentId);
 				} else {
 					this.rows.upsertIssueComment(issueNumber, comment);
 				}
@@ -204,10 +207,7 @@ export class RepoDO extends DurableObject<Env> {
 			if (comment && prNumber !== null) {
 				const commentId = asNumber(comment.id);
 				if (action === "deleted" && commentId !== null) {
-					this.db
-						.delete(schema.prReviewComments)
-						.where(eq(schema.prReviewComments.commentId, commentId))
-						.run();
+					this.deletePrReviewComment(commentId);
 				} else {
 					this.rows.upsertPrReviewComment(prNumber, comment);
 				}
@@ -217,12 +217,12 @@ export class RepoDO extends DurableObject<Env> {
 			if (label) {
 				const name = asString(label.name);
 				if (action === "deleted" && name) {
-					this.db.delete(schema.labels).where(eq(schema.labels.name, name)).run();
+					this.deleteLabel(name);
 				} else {
 					const changes = asRecord(payload.changes);
 					const oldName = asString(asRecord(changes?.name)?.from);
 					if (action === "edited" && oldName && oldName !== name) {
-						this.db.delete(schema.labels).where(eq(schema.labels.name, oldName)).run();
+						this.deleteLabel(oldName);
 					}
 					this.rows.upsertLabel(label);
 				}
@@ -232,7 +232,7 @@ export class RepoDO extends DurableObject<Env> {
 			if (release) {
 				const releaseId = asNumber(release.id);
 				if (action === "deleted" && releaseId !== null) {
-					this.db.delete(schema.releases).where(eq(schema.releases.releaseId, releaseId)).run();
+					this.deleteRelease(releaseId);
 				} else {
 					this.rows.upsertRelease(release);
 				}
@@ -242,7 +242,7 @@ export class RepoDO extends DurableObject<Env> {
 			const after = asString(payload.after);
 			if (ref && after) {
 				if (payload.deleted === true || /^0{40}$/.test(after)) {
-					this.db.delete(schema.gitRefs).where(eq(schema.gitRefs.ref, ref)).run();
+					this.deleteRef(ref);
 				} else {
 					this.rows.upsertRef(ref, after);
 				}
@@ -255,7 +255,7 @@ export class RepoDO extends DurableObject<Env> {
 			const refName = asString(payload.ref);
 			if (refType && refName) {
 				const fullRef = refType === "tag" ? `refs/tags/${refName}` : `refs/heads/${refName}`;
-				this.db.delete(schema.gitRefs).where(eq(schema.gitRefs.ref, fullRef)).run();
+				this.deleteRef(fullRef);
 			}
 		}
 
@@ -268,60 +268,119 @@ export class RepoDO extends DurableObject<Env> {
 		return { accepted: true, duplicate: false, event, action };
 	}
 
+	/** Overlays `fields` on a stored PR, if there is one, leaving `updated_at` alone unless given. */
+	private patchPullRequest(number: number, fields: AnyRecord): void {
+		const row = this.db
+			.select({ payloadJson: schema.pullRequests.payloadJson })
+			.from(schema.pullRequests)
+			.where(eq(schema.pullRequests.number, number))
+			.get();
+		if (row) {
+			const stored = JSON.parse(row.payloadJson) as AnyRecord;
+			const patched = { ...stored, ...fields };
+			if (!("merged" in stored)) {
+				delete patched.merged; // Its absence marks the listing form; see `getPullRequest`.
+			}
+			this.rows.upsertPullRequest(patched);
+		}
+	}
+
+	private applyIssueMutation(issue: AnyRecord): void {
+		const number = asNumber(issue.number);
+		if (issue.pull_request && number !== null) {
+			this.patchPullRequest(number, pickSharedIssueFields(issue));
+		}
+		this.rows.upsertIssue(issue);
+	}
+
+	private deleteLabel(name: string): void {
+		// GitHub label names are case-insensitive
+		this.db
+			.delete(schema.labels)
+			.where(sql`lower(${schema.labels.name}) = ${name.toLowerCase()}`)
+			.run();
+	}
+
+	private deleteIssueComment(commentId: number): void {
+		this.db.delete(schema.issueComments).where(eq(schema.issueComments.commentId, commentId)).run();
+	}
+
+	private deletePrReviewComment(commentId: number): void {
+		this.db
+			.delete(schema.prReviewComments)
+			.where(eq(schema.prReviewComments.commentId, commentId))
+			.run();
+	}
+
+	private deleteRelease(releaseId: number): void {
+		this.db.delete(schema.releases).where(eq(schema.releases.releaseId, releaseId)).run();
+	}
+
+	private deleteRef(ref: string): void {
+		this.db.delete(schema.gitRefs).where(eq(schema.gitRefs.ref, ref)).run();
+	}
+
+	/** Eagerly mirrors a mutation upstream accepted, so the caller can read its own write. */
 	async applyWriteThrough(
 		method: string,
 		repoRelativePath: string,
 		responseBody: string,
 	): Promise<void> {
-		if (!responseBody) {
+		const effect = resolveWriteThrough(method, repoRelativePath, responseBody);
+		if (!effect) {
 			return;
 		}
-		let parsed: AnyRecord | null = null;
-		try {
-			parsed = asRecord(JSON.parse(responseBody));
-		} catch {
-			return;
-		}
-		if (!parsed) {
-			return;
-		}
-
-		const upper = method.toUpperCase();
-		if (upper === "DELETE") {
-			const labelMatch = /^\/labels\/([^/]+)$/.exec(repoRelativePath);
-			if (labelMatch) {
+		switch (effect.kind) {
+			case "upsert-issue":
+				return this.applyIssueMutation(effect.issue);
+			case "patch-issue": {
+				const stored = await this.getIssueJson(effect.number);
+				if (stored) {
+					this.applyIssueMutation({ ...(JSON.parse(stored) as AnyRecord), ...effect.fields });
+				}
+				return;
+			}
+			case "upsert-issue-comment":
+				return this.rows.upsertIssueComment(effect.issueNumber, effect.comment);
+			case "delete-issue-comment":
+				return this.deleteIssueComment(effect.commentId);
+			case "upsert-pull":
+				return this.rows.upsertPullRequest(effect.pull);
+			case "patch-pull":
+				return this.patchPullRequest(effect.number, effect.fields);
+			case "upsert-review":
+				return this.rows.upsertPrReview(effect.prNumber, effect.review);
+			case "delete-review":
 				this.db
-					.delete(schema.labels)
-					.where(eq(schema.labels.name, decodeURIComponent(labelMatch[1])))
+					.delete(schema.prReviews)
+					.where(eq(schema.prReviews.reviewId, effect.reviewId))
 					.run();
-			}
-			return;
-		}
-
-		if (/^\/issues(?:\/\d+)?$/.test(repoRelativePath)) {
-			this.rows.upsertIssue(parsed);
-		} else if (/^\/issues\/(\d+)\/comments$/.test(repoRelativePath)) {
-			const m = /^\/issues\/(\d+)\/comments$/.exec(repoRelativePath);
-			if (m) {
-				this.rows.upsertIssueComment(Number(m[1]), parsed);
-			}
-		} else if (/^\/pulls(?:\/\d+)?$/.test(repoRelativePath)) {
-			this.rows.upsertPullRequest(parsed);
-		} else if (/^\/pulls\/(\d+)\/reviews$/.test(repoRelativePath)) {
-			const m = /^\/pulls\/(\d+)\/reviews$/.exec(repoRelativePath);
-			if (m) {
-				this.rows.upsertPrReview(Number(m[1]), parsed);
-			}
-		} else if (/^\/labels(?:\/[^/]+)?$/.test(repoRelativePath)) {
-			this.rows.upsertLabel(parsed);
-		} else if (/^\/releases(?:\/\d+)?$/.test(repoRelativePath)) {
-			this.rows.upsertRelease(parsed);
-		} else if (repoRelativePath === "" || repoRelativePath === "/") {
-			this.db
-				.update(schema.repoState)
-				.set({ payloadJson: responseBody, updatedAt: Date.now() })
-				.where(eq(schema.repoState.id, 1))
-				.run();
+				return;
+			case "upsert-review-comment":
+				return this.rows.upsertPrReviewComment(effect.prNumber, effect.comment);
+			case "delete-review-comment":
+				return this.deletePrReviewComment(effect.commentId);
+			case "upsert-label":
+				if (effect.previousName) {
+					this.deleteLabel(effect.previousName);
+				}
+				return this.rows.upsertLabel(effect.label);
+			case "delete-label":
+				return this.deleteLabel(effect.name);
+			case "upsert-release":
+				return this.rows.upsertRelease(effect.release);
+			case "delete-release":
+				return this.deleteRelease(effect.releaseId);
+			case "upsert-ref":
+				return this.rows.upsertRef(effect.ref, effect.sha);
+			case "delete-ref":
+				return this.deleteRef(effect.ref);
+			case "update-repo":
+				this.db
+					.update(schema.repoState)
+					.set({ payloadJson: JSON.stringify(effect.repo), updatedAt: Date.now() })
+					.where(eq(schema.repoState.id, 1))
+					.run();
 		}
 	}
 
@@ -629,6 +688,7 @@ export class RepoDO extends DurableObject<Env> {
 					contentType: entry.contentType,
 					headersJson: JSON.stringify(entry.headers),
 					body: entry.body,
+					cachedAt: now,
 					revalidatedAt: now,
 				},
 			})

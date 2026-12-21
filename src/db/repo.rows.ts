@@ -235,6 +235,9 @@ export class RepoRows {
 		if (reviewId === null) {
 			return;
 		}
+		// Webhooks send `approved` where the REST API has `APPROVED`; serve the REST form
+		const state = asString(review.state)?.toUpperCase() ?? "COMMENTED";
+		const payloadJson = JSON.stringify({ ...review, state });
 		const user = asRecord(review.user);
 		this.db
 			.insert(schema.prReviews)
@@ -242,18 +245,18 @@ export class RepoRows {
 				reviewId,
 				prNumber,
 				authorLogin: asString(user?.login)?.toLowerCase() ?? null,
-				state: asString(review.state) ?? "COMMENTED",
+				state,
 				submittedAt: asString(review.submitted_at),
-				payloadJson: JSON.stringify(review),
+				payloadJson,
 			})
 			.onConflictDoUpdate({
 				target: schema.prReviews.reviewId,
 				set: {
 					prNumber,
 					authorLogin: asString(user?.login)?.toLowerCase() ?? null,
-					state: asString(review.state) ?? "COMMENTED",
+					state,
 					submittedAt: asString(review.submitted_at),
-					payloadJson: JSON.stringify(review),
+					payloadJson,
 				},
 			})
 			.run();

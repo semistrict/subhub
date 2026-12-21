@@ -40,8 +40,6 @@ export const repositories = sqliteTable(
 		defaultBranch: text("default_branch"),
 		archived: integer("archived", { mode: "boolean" }).notNull().default(false),
 		removedAt: integer("removed_at"),
-		/** Outbox: background sync change still to be delivered to this repo's Durable Objects. */
-		pendingSync: text("pending_sync").$type<"start" | "stop">(),
 		payloadJson: text("payload_json").notNull(),
 		updatedAt: integer("updated_at").notNull(),
 	},
@@ -91,4 +89,10 @@ export const installationWebhookDeliveries = sqliteTable("webhook_deliveries", {
 	deliveryId: text("delivery_id").primaryKey(),
 	event: text("event").notNull(),
 	receivedAt: integer("received_at").notNull(),
+});
+
+/** Background sync changes still to be delivered to the repos' own Durable Objects. */
+export const syncOutbox = sqliteTable("sync_outbox", {
+	repoId: integer("repo_id").primaryKey(),
+	change: text("change").$type<"start" | "stop">().notNull(),
 });

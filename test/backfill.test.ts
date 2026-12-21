@@ -424,6 +424,11 @@ describe("resumable backfill and reconciliation", () => {
 		});
 		expect(res.headers.get("x-subhub-cache")).toBe("MISS");
 		expect(await res.json()).toMatchObject({ mergeable: true });
+
+		// Merging patches the stored listing form, which must not make it look complete.
+		const merge = JSON.stringify({ merged: true, sha: "b".repeat(40) });
+		await repo().applyWriteThrough("PUT", "/pulls/22/merge", merge);
+		expect((await repo().getPullRequest(22))!.isComplete).toBe(false);
 	});
 
 	it("starts added repos and stops removed ones", async () => {
@@ -448,6 +453,23 @@ describe("resumable backfill and reconciliation", () => {
 		expect(await runDurableObjectAlarm(repo())).toBe(false);
 		await runDurableObjectAlarm(ci());
 		expect(github.requests).toHaveLength(spent);
+	});
+
+	it("still stops a deleted repo whose name is reused before the stop is delivered", async () => {
+		await sendWebhook("installation_repositories", {
+			action: "added",
+			repositories_added: [REPOSITORY],
+		});
+		await runDurableObjectAlarm(installation());
+		await sendWebhook("repository", { action: "deleted", repository: REPOSITORY });
+		await sendWebhook("installation_repositories", {
+			action: "added",
+			repositories_added: [{ ...REPOSITORY, id: REPO_ID + 1 }],
+		});
+		await runDurableObjectAlarm(installation());
+		expect((await repo().getStatus())!.backfillStatus).toBe("stopped");
+		const successor = exports.RepoDO.getByName(repoDoName(INSTALLATION_ID, REPO_ID + 1));
+		expect((await successor.getStatus())!.backfillStatus).toBe("scheduled");
 	});
 
 	it("does not start syncing when the App is uninstalled", async () => {

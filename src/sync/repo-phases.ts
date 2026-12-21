@@ -1,5 +1,5 @@
 import type { RepoRows } from "../db/repo.rows.ts";
-import { type AnyRecord, asRecord, asString, recordsIn } from "../lib/json.ts";
+import { type AnyRecord, asRecord, asString, recordsIn, trailingNumber } from "../lib/json.ts";
 import type { PageOutcome, SyncPhase } from "./engine.ts";
 
 const RECENT_COMMENTS_MS = 90 * 24 * 60 * 60_000;
@@ -27,12 +27,6 @@ const FEED_QUERY = "sort=updated&direction=desc&per_page=100";
 
 function feedOutcome(items: AnyRecord[]): PageOutcome {
 	return { items: items.length, newest: asString(items[0]?.updated_at) };
-}
-
-/** The number a comment belongs to, from the URL of its issue or pull request. */
-function parentNumber(url: unknown): number | null {
-	const match = /\/(\d+)$/.exec(asString(url) ?? "");
-	return match ? Number(match[1]) : null;
 }
 
 export function repoPhases(
@@ -168,7 +162,7 @@ export function repoPhases(
 			ingest: ({ body }) => {
 				const comments = listingItems(body);
 				for (const comment of comments) {
-					const issueNumber = parentNumber(comment.issue_url);
+					const issueNumber = trailingNumber(comment.issue_url);
 					if (issueNumber !== null) {
 						rows.upsertIssueComment(issueNumber, comment, "sync");
 					}
@@ -189,7 +183,7 @@ export function repoPhases(
 			ingest: ({ body }) => {
 				const comments = listingItems(body);
 				for (const comment of comments) {
-					const prNumber = parentNumber(comment.pull_request_url);
+					const prNumber = trailingNumber(comment.pull_request_url);
 					if (prNumber !== null) {
 						rows.upsertPrReviewComment(prNumber, comment, "sync");
 					}
