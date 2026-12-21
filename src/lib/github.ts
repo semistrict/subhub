@@ -1,9 +1,4 @@
-export interface GitHubRateLimitInfo {
-	limit: number | null;
-	remaining: number | null;
-	resetAt: number | null;
-	retryAfterMs: number | null;
-}
+import { type GitHubRateLimitInfo, parseRateLimit } from "./rate-limit.ts";
 
 export interface UpstreamGitHubResponse {
 	status: number;
@@ -25,43 +20,6 @@ const FORWARDED_RESPONSE_HEADERS = [
 	"x-github-media-type",
 	"x-poll-interval",
 ];
-
-export function parseRateLimitHeaders(headers: Headers): GitHubRateLimitInfo {
-	const parseNum = (name: string): number | null => {
-		const val = headers.get(name);
-		if (!val) {
-			return null;
-		}
-		const n = Number(val);
-		return Number.isFinite(n) ? n : null;
-	};
-
-	const resetSec = parseNum("x-ratelimit-reset");
-	const retryAfterSec = parseNum("retry-after");
-
-	return {
-		limit: parseNum("x-ratelimit-limit"),
-		remaining: parseNum("x-ratelimit-remaining"),
-		resetAt: resetSec !== null ? resetSec * 1000 : null,
-		retryAfterMs: retryAfterSec !== null ? retryAfterSec * 1000 : null,
-	};
-}
-
-export function shouldBackoffBackgroundSync(
-	remaining: number | null,
-	resetAt: number | null,
-	safetyWatermark = 500,
-): number | null {
-	if (remaining === null || remaining >= safetyWatermark) {
-		return null;
-	}
-	const now = Date.now();
-	if (resetAt !== null && resetAt > now) {
-		// Add 5-30s deterministic jitter spread so repos don't wake in lockstep
-		return resetAt - now + 5_000;
-	}
-	return 60_000;
-}
 
 export async function callUpstreamGitHub(opts: {
 	origin: string;
@@ -94,7 +52,6 @@ export async function callUpstreamGitHub(opts: {
 		body: opts.method === "GET" || opts.method === "HEAD" ? undefined : (opts.body ?? undefined),
 	});
 
-	const rateLimit = parseRateLimitHeaders(response.headers);
 	const pickedHeaders: Record<string, string> = {};
 	for (const name of FORWARDED_RESPONSE_HEADERS) {
 		const value = response.headers.get(name);
@@ -113,6 +70,6 @@ export async function callUpstreamGitHub(opts: {
 		contentType: response.headers.get("content-type") ?? "application/json; charset=utf-8",
 		headers: pickedHeaders,
 		body,
-		rateLimit,
+		rateLimit: parseRateLimit(response.status, response.headers, body),
 	};
 }

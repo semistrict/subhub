@@ -52,6 +52,15 @@ export function buildLinkHeader(
 	return links.length > 0 ? links.join(", ") : null;
 }
 
+/** Maps each `rel` of a `Link` header to its URL. */
+export function parseLinkHeader(header: string | null): Record<string, string | undefined> {
+	const links: Record<string, string | undefined> = {};
+	for (const match of (header ?? "").matchAll(/<([^>]+)>\s*;[^,<]*\brel="([^"]+)"/g)) {
+		links[match[2]!] = match[1]!;
+	}
+	return links;
+}
+
 export type CacheStatus = "HIT" | "MISS" | "REVALIDATED" | "WRITE_THROUGH" | "PROXY" | "ARTIFACTS";
 
 export function jsonArrayBody(itemsJson: string[]): string {

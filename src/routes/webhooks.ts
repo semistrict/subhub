@@ -1,6 +1,7 @@
 import { exports } from "cloudflare:workers";
 import { installationDoName, repoCiDoName, repoDoName } from "../lib/auth.ts";
 import { verifyGitHubWebhookSignature } from "../lib/crypto.ts";
+import { type AnyRecord, asNumber, asRecord, asString } from "../lib/json.ts";
 import { archiveWebhookToBasin, extractWebhookHeaders } from "../lib/webhook-archive.ts";
 import type { WebhookAck } from "../types.ts";
 
@@ -37,22 +38,6 @@ const REPO_EVENTS = new Set([
 	"create",
 	"delete",
 ]);
-
-type AnyRecord = Record<string, unknown>;
-
-function asRecord(value: unknown): AnyRecord | null {
-	return value !== null && typeof value === "object" && !Array.isArray(value)
-		? (value as AnyRecord)
-		: null;
-}
-
-function asString(value: unknown): string | null {
-	return typeof value === "string" ? value : null;
-}
-
-function asNumber(value: unknown): number | null {
-	return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
 
 export interface WebhookDispatchResult {
 	ok: boolean;

@@ -8,6 +8,20 @@
 			"when": 1797845759465,
 			"tag": "0000_sticky_aqueduct",
 			"breakpoints": true
+		},
+		{
+			"idx": 1,
+			"version": "6",
+			"when": 1797888429530,
+			"tag": "0001_resumable_backfill",
+			"breakpoints": true
+		},
+		{
+			"idx": 2,
+			"version": "6",
+			"when": 1797888430206,
+			"tag": "0002_drop_repo_etag",
+			"breakpoints": true
 		}
 	]
 }

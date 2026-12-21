@@ -5,71 +5,25 @@ import { drizzle, type DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlit
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import repoMigrations from "../../drizzle/repo/migrations.js";
 import * as schema from "../db/repo.schema.ts";
-import { installationDoName } from "../lib/auth.ts";
-import { callUpstreamGitHub, shouldBackoffBackgroundSync } from "../lib/github.ts";
-import type { CachedHttpResponse, GitRefObject, RepoStatusSnapshot, WebhookAck } from "../types.ts";
-
-const RECONCILE_INTERVAL_MS = 15 * 60_000;
-
-type AnyRecord = Record<string, unknown>;
-
-function asRecord(value: unknown): AnyRecord | null {
-	return value !== null && typeof value === "object" && !Array.isArray(value)
-		? (value as AnyRecord)
-		: null;
-}
-
-function asString(value: unknown): string | null {
-	return typeof value === "string" ? value : null;
-}
-
-function asNumber(value: unknown): number | null {
-	return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function extractLabelNames(value: unknown): string[] {
-	if (!Array.isArray(value)) {
-		return [];
-	}
-	const names: string[] = [];
-	for (const item of value) {
-		if (typeof item === "string") {
-			names.push(item.toLowerCase());
-		} else {
-			const rec = asRecord(item);
-			const name = asString(rec?.name);
-			if (name) {
-				names.push(name.toLowerCase());
-			}
-		}
-	}
-	return names;
-}
-
-function extractAssigneeLogins(value: unknown): string[] {
-	if (!Array.isArray(value)) {
-		return [];
-	}
-	const logins: string[] = [];
-	for (const item of value) {
-		const rec = asRecord(item);
-		const login = asString(rec?.login);
-		if (login) {
-			logins.push(login.toLowerCase());
-		}
-	}
-	return logins;
-}
-
-function isNewerOrEqual(incomingUpdatedAt: string, existingUpdatedAt: string | undefined): boolean {
-	if (!existingUpdatedAt) {
-		return true;
-	}
-	return incomingUpdatedAt >= existingUpdatedAt;
-}
+import { RepoRows } from "../db/repo.rows.ts";
+import { type AnyRecord, asNumber, asRecord, asString } from "../lib/json.ts";
+import type { GitHubRateLimitInfo } from "../lib/rate-limit.ts";
+import { SyncEngine } from "../sync/engine.ts";
+import { repoPhases } from "../sync/repo-phases.ts";
+import { RepoUpstream, type SyncStateStore } from "../sync/repo-upstream.ts";
+import type {
+	CachedHttpResponse,
+	GitRefObject,
+	RepoIdentity,
+	RepoStatusSnapshot,
+	WebhookAck,
+} from "../types.ts";
 
 export class RepoDO extends DurableObject<Env> {
 	private readonly db: DrizzleSqliteDODatabase<typeof schema>;
+	private readonly rows: RepoRows;
+	private readonly upstream: RepoUpstream;
+	private readonly sync: SyncEngine;
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
@@ -77,23 +31,49 @@ export class RepoDO extends DurableObject<Env> {
 		void ctx.blockConcurrencyWhile(async () => {
 			await migrate(this.db, repoMigrations);
 		});
+		this.rows = new RepoRows(this.db);
+
+		const state: SyncStateStore = {
+			read: () => this.readState() ?? null,
+			patch: (values) => this.patchState(values),
+		};
+		const jitterKey = ctx.id.toString();
+		this.upstream = new RepoUpstream(env.GITHUB_API_ORIGIN, state, jitterKey);
+		this.sync = new SyncEngine(
+			ctx.storage,
+			this.db,
+			state,
+			this.upstream,
+			repoPhases(this.rows, (repo) => this.applyRepoMetadata(repo)),
+			jitterKey,
+		);
 	}
 
-	async ensureInitialized(params: {
-		installationId: number;
-		repoId: number;
-		owner: string;
-		name: string;
-		fullName: string;
-		defaultBranch?: string | null;
-		payloadJson?: string | null;
-	}): Promise<void> {
-		const now = Date.now();
-		const existing = this.db
-			.select()
-			.from(schema.repoState)
+	private readState(): typeof schema.repoState.$inferSelect | undefined {
+		return this.db.select().from(schema.repoState).where(eq(schema.repoState.id, 1)).get();
+	}
+
+	private patchState(values: Partial<typeof schema.repoState.$inferInsert>): void {
+		this.db
+			.update(schema.repoState)
+			.set({ ...values, updatedAt: Date.now() })
 			.where(eq(schema.repoState.id, 1))
-			.get();
+			.run();
+	}
+
+	private applyRepoMetadata(repo: AnyRecord): void {
+		const identity = {
+			owner: asString(asRecord(repo.owner)?.login)?.toLowerCase(),
+			name: asString(repo.name)?.toLowerCase(),
+			fullName: asString(repo.full_name)?.toLowerCase(),
+			defaultBranch: asString(repo.default_branch) ?? undefined,
+		};
+		this.patchState({ ...identity, payloadJson: JSON.stringify(repo) });
+	}
+
+	async ensureInitialized(params: RepoIdentity & { payloadJson?: string | null }): Promise<void> {
+		const now = Date.now();
+		const existing = this.readState();
 
 		if (!existing) {
 			this.db
@@ -128,330 +108,7 @@ export class RepoDO extends DurableObject<Env> {
 	}
 
 	async getRepoJson(): Promise<string | null> {
-		const row = this.db.select().from(schema.repoState).where(eq(schema.repoState.id, 1)).get();
-		return row?.payloadJson ?? null;
-	}
-
-	private upsertIssueRow(issue: AnyRecord, isPrOverride?: boolean): void {
-		const number = asNumber(issue.number);
-		const githubId = asNumber(issue.id);
-		if (number === null || githubId === null) {
-			return;
-		}
-		const nowIso = new Date().toISOString();
-		const updatedAt = asString(issue.updated_at) ?? nowIso;
-
-		const existing = this.db
-			.select({ updatedAt: schema.issues.updatedAt })
-			.from(schema.issues)
-			.where(eq(schema.issues.number, number))
-			.get();
-		if (!isNewerOrEqual(updatedAt, existing?.updatedAt)) {
-			return;
-		}
-
-		const user = asRecord(issue.user);
-		const milestone = asRecord(issue.milestone);
-		const isPr = isPrOverride ?? Boolean(issue.pull_request);
-
-		this.db
-			.insert(schema.issues)
-			.values({
-				number,
-				githubId,
-				isPr,
-				state: asString(issue.state) ?? "open",
-				title: asString(issue.title) ?? "",
-				authorLogin: asString(user?.login)?.toLowerCase() ?? null,
-				labelsJson: JSON.stringify(extractLabelNames(issue.labels)),
-				assigneesJson: JSON.stringify(extractAssigneeLogins(issue.assignees)),
-				milestoneNumber: asNumber(milestone?.number),
-				createdAt: asString(issue.created_at) ?? nowIso,
-				updatedAt,
-				closedAt: asString(issue.closed_at),
-				payloadJson: JSON.stringify(issue),
-			})
-			.onConflictDoUpdate({
-				target: schema.issues.number,
-				set: {
-					githubId,
-					isPr,
-					state: asString(issue.state) ?? "open",
-					title: asString(issue.title) ?? "",
-					authorLogin: asString(user?.login)?.toLowerCase() ?? null,
-					labelsJson: JSON.stringify(extractLabelNames(issue.labels)),
-					assigneesJson: JSON.stringify(extractAssigneeLogins(issue.assignees)),
-					milestoneNumber: asNumber(milestone?.number),
-					updatedAt,
-					closedAt: asString(issue.closed_at),
-					payloadJson: JSON.stringify(issue),
-				},
-			})
-			.run();
-	}
-
-	private upsertPullRequestRow(pr: AnyRecord): void {
-		const number = asNumber(pr.number);
-		const githubId = asNumber(pr.id);
-		if (number === null || githubId === null) {
-			return;
-		}
-		const nowIso = new Date().toISOString();
-		const updatedAt = asString(pr.updated_at) ?? nowIso;
-
-		const existing = this.db
-			.select({ updatedAt: schema.pullRequests.updatedAt })
-			.from(schema.pullRequests)
-			.where(eq(schema.pullRequests.number, number))
-			.get();
-		if (!isNewerOrEqual(updatedAt, existing?.updatedAt)) {
-			return;
-		}
-
-		const head = asRecord(pr.head);
-		const base = asRecord(pr.base);
-		const user = asRecord(pr.user);
-
-		this.db
-			.insert(schema.pullRequests)
-			.values({
-				number,
-				githubId,
-				state: asString(pr.state) ?? "open",
-				draft: pr.draft === true,
-				merged: pr.merged === true || pr.merged_at !== null,
-				headRef: asString(head?.ref),
-				headSha: asString(head?.sha),
-				headLabel: asString(head?.label)?.toLowerCase() ?? null,
-				baseRef: asString(base?.ref),
-				baseSha: asString(base?.sha),
-				authorLogin: asString(user?.login)?.toLowerCase() ?? null,
-				createdAt: asString(pr.created_at) ?? nowIso,
-				updatedAt,
-				mergedAt: asString(pr.merged_at),
-				payloadJson: JSON.stringify(pr),
-			})
-			.onConflictDoUpdate({
-				target: schema.pullRequests.number,
-				set: {
-					githubId,
-					state: asString(pr.state) ?? "open",
-					draft: pr.draft === true,
-					merged: pr.merged === true || pr.merged_at !== null,
-					headRef: asString(head?.ref),
-					headSha: asString(head?.sha),
-					headLabel: asString(head?.label)?.toLowerCase() ?? null,
-					baseRef: asString(base?.ref),
-					baseSha: asString(base?.sha),
-					authorLogin: asString(user?.login)?.toLowerCase() ?? null,
-					updatedAt,
-					mergedAt: asString(pr.merged_at),
-					payloadJson: JSON.stringify(pr),
-				},
-			})
-			.run();
-
-		// GitHub's /issues endpoint includes pull requests as issues with a `pull_request` object
-		this.upsertIssueRow(
-			{
-				...pr,
-				pull_request: pr.pull_request ?? {
-					url: pr.url ?? null,
-					html_url: pr.html_url ?? null,
-					diff_url: pr.diff_url ?? null,
-					patch_url: pr.patch_url ?? null,
-					merged_at: pr.merged_at ?? null,
-				},
-			},
-			true,
-		);
-	}
-
-	private upsertIssueCommentRow(issueNumber: number, comment: AnyRecord): void {
-		const commentId = asNumber(comment.id);
-		if (commentId === null) {
-			return;
-		}
-		const nowIso = new Date().toISOString();
-		const updatedAt = asString(comment.updated_at) ?? nowIso;
-		const user = asRecord(comment.user);
-
-		this.db
-			.insert(schema.issueComments)
-			.values({
-				commentId,
-				issueNumber,
-				authorLogin: asString(user?.login)?.toLowerCase() ?? null,
-				createdAt: asString(comment.created_at) ?? nowIso,
-				updatedAt,
-				payloadJson: JSON.stringify(comment),
-			})
-			.onConflictDoUpdate({
-				target: schema.issueComments.commentId,
-				set: {
-					issueNumber,
-					authorLogin: asString(user?.login)?.toLowerCase() ?? null,
-					updatedAt,
-					payloadJson: JSON.stringify(comment),
-				},
-			})
-			.run();
-	}
-
-	private upsertPrReviewRow(prNumber: number, review: AnyRecord): void {
-		const reviewId = asNumber(review.id);
-		if (reviewId === null) {
-			return;
-		}
-		const user = asRecord(review.user);
-		this.db
-			.insert(schema.prReviews)
-			.values({
-				reviewId,
-				prNumber,
-				authorLogin: asString(user?.login)?.toLowerCase() ?? null,
-				state: asString(review.state) ?? "COMMENTED",
-				submittedAt: asString(review.submitted_at),
-				payloadJson: JSON.stringify(review),
-			})
-			.onConflictDoUpdate({
-				target: schema.prReviews.reviewId,
-				set: {
-					prNumber,
-					authorLogin: asString(user?.login)?.toLowerCase() ?? null,
-					state: asString(review.state) ?? "COMMENTED",
-					submittedAt: asString(review.submitted_at),
-					payloadJson: JSON.stringify(review),
-				},
-			})
-			.run();
-	}
-
-	private upsertPrReviewCommentRow(prNumber: number, comment: AnyRecord): void {
-		const commentId = asNumber(comment.id);
-		if (commentId === null) {
-			return;
-		}
-		const nowIso = new Date().toISOString();
-		const user = asRecord(comment.user);
-		this.db
-			.insert(schema.prReviewComments)
-			.values({
-				commentId,
-				prNumber,
-				reviewId: asNumber(comment.pull_request_review_id),
-				path: asString(comment.path),
-				authorLogin: asString(user?.login)?.toLowerCase() ?? null,
-				createdAt: asString(comment.created_at) ?? nowIso,
-				updatedAt: asString(comment.updated_at) ?? nowIso,
-				payloadJson: JSON.stringify(comment),
-			})
-			.onConflictDoUpdate({
-				target: schema.prReviewComments.commentId,
-				set: {
-					reviewId: asNumber(comment.pull_request_review_id),
-					path: asString(comment.path),
-					updatedAt: asString(comment.updated_at) ?? nowIso,
-					payloadJson: JSON.stringify(comment),
-				},
-			})
-			.run();
-	}
-
-	private upsertLabelRow(label: AnyRecord): void {
-		const name = asString(label.name);
-		if (!name) {
-			return;
-		}
-		const now = Date.now();
-		this.db
-			.insert(schema.labels)
-			.values({
-				name,
-				githubId: asNumber(label.id),
-				color: asString(label.color),
-				description: asString(label.description),
-				payloadJson: JSON.stringify(label),
-				updatedAt: now,
-			})
-			.onConflictDoUpdate({
-				target: schema.labels.name,
-				set: {
-					githubId: asNumber(label.id),
-					color: asString(label.color),
-					description: asString(label.description),
-					payloadJson: JSON.stringify(label),
-					updatedAt: now,
-				},
-			})
-			.run();
-	}
-
-	private upsertReleaseRow(release: AnyRecord): void {
-		const releaseId = asNumber(release.id);
-		if (releaseId === null) {
-			return;
-		}
-		const now = Date.now();
-		this.db
-			.insert(schema.releases)
-			.values({
-				releaseId,
-				tagName: asString(release.tag_name) ?? "",
-				draft: release.draft === true,
-				prerelease: release.prerelease === true,
-				publishedAt: asString(release.published_at),
-				updatedAt: now,
-				payloadJson: JSON.stringify(release),
-			})
-			.onConflictDoUpdate({
-				target: schema.releases.releaseId,
-				set: {
-					tagName: asString(release.tag_name) ?? "",
-					draft: release.draft === true,
-					prerelease: release.prerelease === true,
-					publishedAt: asString(release.published_at),
-					updatedAt: now,
-					payloadJson: JSON.stringify(release),
-				},
-			})
-			.run();
-	}
-
-	private upsertRefRow(
-		ref: string,
-		sha: string,
-		extra?: { protected?: boolean; payload?: AnyRecord },
-	): void {
-		const now = Date.now();
-		const name = ref.replace(/^refs\/heads\//, "").replace(/^refs\/tags\//, "");
-		const payload: AnyRecord = extra?.payload ?? {
-			ref,
-			name,
-			commit: { sha },
-			object: { sha, type: "commit" },
-			protected: extra?.protected ?? false,
-		};
-		this.db
-			.insert(schema.gitRefs)
-			.values({
-				ref,
-				sha,
-				objectType: "commit",
-				isProtected: extra?.protected ?? false,
-				payloadJson: JSON.stringify(payload),
-				updatedAt: now,
-			})
-			.onConflictDoUpdate({
-				target: schema.gitRefs.ref,
-				set: {
-					sha,
-					isProtected: extra?.protected ?? false,
-					payloadJson: JSON.stringify(payload),
-					updatedAt: now,
-				},
-			})
-			.run();
+		return this.readState()?.payloadJson ?? null;
 	}
 
 	async ingestWebhook(deliveryId: string, event: string, payloadJson: string): Promise<WebhookAck> {
@@ -504,7 +161,7 @@ export class RepoDO extends DurableObject<Env> {
 				if (action === "deleted" && num !== null) {
 					this.db.delete(schema.issues).where(eq(schema.issues.number, num)).run();
 				} else {
-					this.upsertIssueRow(issue);
+					this.rows.upsertIssue(issue);
 				}
 			}
 		} else if (event === "issue_comment") {
@@ -512,7 +169,7 @@ export class RepoDO extends DurableObject<Env> {
 			const comment = asRecord(payload.comment);
 			const issueNumber = asNumber(issue?.number);
 			if (issue) {
-				this.upsertIssueRow(issue);
+				this.rows.upsertIssue(issue);
 			}
 			if (comment && issueNumber !== null) {
 				const commentId = asNumber(comment.id);
@@ -522,23 +179,23 @@ export class RepoDO extends DurableObject<Env> {
 						.where(eq(schema.issueComments.commentId, commentId))
 						.run();
 				} else {
-					this.upsertIssueCommentRow(issueNumber, comment);
+					this.rows.upsertIssueComment(issueNumber, comment);
 				}
 			}
 		} else if (event === "pull_request") {
 			const pr = asRecord(payload.pull_request);
 			if (pr) {
-				this.upsertPullRequestRow(pr);
+				this.rows.upsertPullRequest(pr);
 			}
 		} else if (event === "pull_request_review") {
 			const pr = asRecord(payload.pull_request);
 			const review = asRecord(payload.review);
 			const prNumber = asNumber(pr?.number);
 			if (pr) {
-				this.upsertPullRequestRow(pr);
+				this.rows.upsertPullRequest(pr);
 			}
 			if (review && prNumber !== null) {
-				this.upsertPrReviewRow(prNumber, review);
+				this.rows.upsertPrReview(prNumber, review);
 			}
 		} else if (event === "pull_request_review_comment") {
 			const pr = asRecord(payload.pull_request);
@@ -552,7 +209,7 @@ export class RepoDO extends DurableObject<Env> {
 						.where(eq(schema.prReviewComments.commentId, commentId))
 						.run();
 				} else {
-					this.upsertPrReviewCommentRow(prNumber, comment);
+					this.rows.upsertPrReviewComment(prNumber, comment);
 				}
 			}
 		} else if (event === "label") {
@@ -567,7 +224,7 @@ export class RepoDO extends DurableObject<Env> {
 					if (action === "edited" && oldName && oldName !== name) {
 						this.db.delete(schema.labels).where(eq(schema.labels.name, oldName)).run();
 					}
-					this.upsertLabelRow(label);
+					this.rows.upsertLabel(label);
 				}
 			}
 		} else if (event === "release") {
@@ -577,7 +234,7 @@ export class RepoDO extends DurableObject<Env> {
 				if (action === "deleted" && releaseId !== null) {
 					this.db.delete(schema.releases).where(eq(schema.releases.releaseId, releaseId)).run();
 				} else {
-					this.upsertReleaseRow(release);
+					this.rows.upsertRelease(release);
 				}
 			}
 		} else if (event === "push") {
@@ -587,7 +244,7 @@ export class RepoDO extends DurableObject<Env> {
 				if (payload.deleted === true || /^0{40}$/.test(after)) {
 					this.db.delete(schema.gitRefs).where(eq(schema.gitRefs.ref, ref)).run();
 				} else {
-					this.upsertRefRow(ref, after);
+					this.rows.upsertRef(ref, after);
 				}
 				this.db.delete(schema.httpCache).where(like(schema.httpCache.cacheKey, "/contents%")).run();
 				this.db.delete(schema.httpCache).where(like(schema.httpCache.cacheKey, "/commits%")).run();
@@ -642,23 +299,23 @@ export class RepoDO extends DurableObject<Env> {
 		}
 
 		if (/^\/issues(?:\/\d+)?$/.test(repoRelativePath)) {
-			this.upsertIssueRow(parsed);
+			this.rows.upsertIssue(parsed);
 		} else if (/^\/issues\/(\d+)\/comments$/.test(repoRelativePath)) {
 			const m = /^\/issues\/(\d+)\/comments$/.exec(repoRelativePath);
 			if (m) {
-				this.upsertIssueCommentRow(Number(m[1]), parsed);
+				this.rows.upsertIssueComment(Number(m[1]), parsed);
 			}
 		} else if (/^\/pulls(?:\/\d+)?$/.test(repoRelativePath)) {
-			this.upsertPullRequestRow(parsed);
+			this.rows.upsertPullRequest(parsed);
 		} else if (/^\/pulls\/(\d+)\/reviews$/.test(repoRelativePath)) {
 			const m = /^\/pulls\/(\d+)\/reviews$/.exec(repoRelativePath);
 			if (m) {
-				this.upsertPrReviewRow(Number(m[1]), parsed);
+				this.rows.upsertPrReview(Number(m[1]), parsed);
 			}
 		} else if (/^\/labels(?:\/[^/]+)?$/.test(repoRelativePath)) {
-			this.upsertLabelRow(parsed);
+			this.rows.upsertLabel(parsed);
 		} else if (/^\/releases(?:\/\d+)?$/.test(repoRelativePath)) {
-			this.upsertReleaseRow(parsed);
+			this.rows.upsertRelease(parsed);
 		} else if (repoRelativePath === "" || repoRelativePath === "/") {
 			this.db
 				.update(schema.repoState)
@@ -801,13 +458,22 @@ export class RepoDO extends DurableObject<Env> {
 		};
 	}
 
-	async getPullRequestJson(number: number): Promise<string | null> {
+	/**
+	 * `isComplete` tells the single-PR representation from the reduced one GitHub uses in listings
+	 * and review webhooks, which lacks `merged`, `mergeable`, diff counts and the like.
+	 */
+	async getPullRequest(
+		number: number,
+	): Promise<{ payloadJson: string; isComplete: boolean } | null> {
 		const row = this.db
 			.select({ payloadJson: schema.pullRequests.payloadJson })
 			.from(schema.pullRequests)
 			.where(eq(schema.pullRequests.number, number))
 			.get();
-		return row?.payloadJson ?? null;
+		if (!row) {
+			return null;
+		}
+		return { payloadJson: row.payloadJson, isComplete: "merged" in JSON.parse(row.payloadJson) };
 	}
 
 	async listPrReviews(
@@ -977,66 +643,32 @@ export class RepoDO extends DurableObject<Env> {
 			.run();
 	}
 
-	async recordRateLimit(remaining: number | null, resetAt: number | null): Promise<void> {
-		if (remaining === null && resetAt === null) {
-			return;
-		}
-		this.db
-			.update(schema.repoState)
-			.set({
-				rateLimitRemaining: remaining,
-				rateLimitResetAt: resetAt,
-				updatedAt: Date.now(),
-			})
-			.where(eq(schema.repoState.id, 1))
-			.run();
+	/** Lets interactive traffic, which shares the installation's quota, pause background sync. */
+	async observeRateLimit(info: GitHubRateLimitInfo): Promise<void> {
+		this.upstream.observe(info);
 	}
 
 	async getCachedUpstreamToken(): Promise<string | null> {
-		const now = Date.now();
-		const state = this.db.select().from(schema.repoState).where(eq(schema.repoState.id, 1)).get();
-		if (!state) {
-			return null;
-		}
-		if (
-			state.cachedToken &&
-			state.cachedTokenExpiresAt &&
-			state.cachedTokenExpiresAt - now > 120_000
-		) {
-			return state.cachedToken;
-		}
-		const instStub = this.ctx.exports.InstallationDO.getByName(
-			installationDoName(state.installationId),
-		);
-		const fresh = await instStub.getInstallationAccessToken(state.installationId);
-		if (!fresh) {
-			return null;
-		}
-		this.db
-			.update(schema.repoState)
-			.set({
-				cachedToken: fresh.token,
-				cachedTokenExpiresAt: fresh.expiresAt,
-				updatedAt: now,
-			})
-			.where(eq(schema.repoState.id, 1))
-			.run();
-		return fresh.token;
+		return this.upstream.getToken();
 	}
 
-	async scheduleSync(delayMs = 1_000): Promise<{ scheduledAt: number }> {
+	/** Starts, resumes or hastens background sync; idempotent. */
+	async startSync(identity: RepoIdentity, delayMs = 1_000): Promise<{ scheduledAt: number }> {
+		await this.ensureInitialized(identity);
+		this.sync.requestRun();
 		const scheduledAt = Date.now() + Math.max(0, delayMs);
-		this.db
-			.update(schema.repoState)
-			.set({ backfillStatus: "scheduled", updatedAt: Date.now() })
-			.where(eq(schema.repoState.id, 1))
-			.run();
 		await this.ctx.storage.setAlarm(scheduledAt);
 		return { scheduledAt };
 	}
 
+	/** Ends background sync when the App loses access; replicated rows stay. */
+	async stopSync(): Promise<void> {
+		this.sync.stop();
+		await this.ctx.storage.deleteAlarm();
+	}
+
 	async getStatus(): Promise<RepoStatusSnapshot | null> {
-		const state = this.db.select().from(schema.repoState).where(eq(schema.repoState.id, 1)).get();
+		const state = this.readState();
 		if (!state) {
 			return null;
 		}
@@ -1051,15 +683,19 @@ export class RepoDO extends DurableObject<Env> {
 			repoId: state.repoId,
 			fullName: state.fullName,
 			backfillStatus: state.backfillStatus,
+			backfill: this.sync.progress(),
 			lastWebhookAt: state.lastWebhookAt,
 			lastReconciledAt: state.lastReconciledAt,
 			rateLimitRemaining: state.rateLimitRemaining,
 			rateLimitResetAt: state.rateLimitResetAt,
+			rateLimitPausedUntil: state.rateLimitPausedUntil,
+			nextAlarmAt: await this.ctx.storage.getAlarm(),
 			counts: {
 				issues: countOf(schema.issues),
 				pullRequests: countOf(schema.pullRequests),
 				issueComments: countOf(schema.issueComments),
 				prReviews: countOf(schema.prReviews),
+				prReviewComments: countOf(schema.prReviewComments),
 				labels: countOf(schema.labels),
 				releases: countOf(schema.releases),
 				refs: countOf(schema.gitRefs),
@@ -1069,89 +705,9 @@ export class RepoDO extends DurableObject<Env> {
 	}
 
 	async alarm(): Promise<void> {
-		const state = this.db.select().from(schema.repoState).where(eq(schema.repoState.id, 1)).get();
-		if (!state) {
-			return;
+		const next = await this.sync.tick();
+		if (next !== null) {
+			await this.ctx.storage.setAlarm(next);
 		}
-
-		const backoffMs = shouldBackoffBackgroundSync(state.rateLimitRemaining, state.rateLimitResetAt);
-		if (backoffMs !== null) {
-			await this.ctx.storage.setAlarm(Date.now() + backoffMs);
-			return;
-		}
-
-		const token = await this.getCachedUpstreamToken();
-		if (!token) {
-			this.db
-				.update(schema.repoState)
-				.set({ backfillStatus: "awaiting_credentials", updatedAt: Date.now() })
-				.where(eq(schema.repoState.id, 1))
-				.run();
-			return;
-		}
-
-		this.db
-			.update(schema.repoState)
-			.set({ backfillStatus: "syncing", updatedAt: Date.now() })
-			.where(eq(schema.repoState.id, 1))
-			.run();
-
-		const repoRes = await callUpstreamGitHub({
-			origin: this.env.GITHUB_API_ORIGIN,
-			method: "GET",
-			pathWithQuery: `/repos/${state.fullName}`,
-			token,
-			etag: state.repoEtag,
-		});
-		await this.recordRateLimit(repoRes.rateLimit.remaining, repoRes.rateLimit.resetAt);
-
-		if (repoRes.ok && !repoRes.notModified) {
-			const repoJson = asRecord(JSON.parse(repoRes.body));
-			if (repoJson) {
-				this.db
-					.update(schema.repoState)
-					.set({
-						repoEtag: repoRes.etag,
-						defaultBranch: asString(repoJson.default_branch) ?? state.defaultBranch,
-						payloadJson: repoRes.body,
-						updatedAt: Date.now(),
-					})
-					.where(eq(schema.repoState.id, 1))
-					.run();
-			}
-		}
-
-		const issuesRes = await callUpstreamGitHub({
-			origin: this.env.GITHUB_API_ORIGIN,
-			method: "GET",
-			pathWithQuery: `/repos/${state.fullName}/issues?state=all&sort=updated&direction=desc&per_page=100`,
-			token,
-		});
-		await this.recordRateLimit(issuesRes.rateLimit.remaining, issuesRes.rateLimit.resetAt);
-
-		if (issuesRes.ok) {
-			const list = JSON.parse(issuesRes.body) as unknown[];
-			if (Array.isArray(list)) {
-				for (const item of list) {
-					const rec = asRecord(item);
-					if (rec) {
-						this.upsertIssueRow(rec);
-					}
-				}
-			}
-		}
-
-		const now = Date.now();
-		this.db
-			.update(schema.repoState)
-			.set({
-				backfillStatus: "synced",
-				lastReconciledAt: now,
-				updatedAt: now,
-			})
-			.where(eq(schema.repoState.id, 1))
-			.run();
-
-		await this.ctx.storage.setAlarm(now + RECONCILE_INTERVAL_MS);
 	}
 }

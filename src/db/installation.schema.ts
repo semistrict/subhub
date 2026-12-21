@@ -40,6 +40,8 @@ export const repositories = sqliteTable(
 		defaultBranch: text("default_branch"),
 		archived: integer("archived", { mode: "boolean" }).notNull().default(false),
 		removedAt: integer("removed_at"),
+		/** Outbox: background sync change still to be delivered to this repo's Durable Objects. */
+		pendingSync: text("pending_sync").$type<"start" | "stop">(),
 		payloadJson: text("payload_json").notNull(),
 		updatedAt: integer("updated_at").notNull(),
 	},
