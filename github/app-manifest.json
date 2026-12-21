@@ -1,0 +1,45 @@
+{
+	"name": "subhub-semistrict",
+	"url": "https://github.com/semistrict/subhub",
+	"description": "Read-replica cache of GitHub data, kept current by webhooks.",
+	"public": false,
+	"hook_attributes": {
+		"url": "https://subhub.ramon3525.workers.dev/webhooks/github",
+		"active": true
+	},
+	"default_permissions": {
+		"actions": "read",
+		"checks": "read",
+		"contents": "read",
+		"deployments": "read",
+		"issues": "read",
+		"members": "read",
+		"metadata": "read",
+		"pull_requests": "read",
+		"statuses": "read"
+	},
+	"default_events": [
+		"check_run",
+		"check_suite",
+		"create",
+		"delete",
+		"deployment",
+		"deployment_status",
+		"issue_comment",
+		"issues",
+		"label",
+		"member",
+		"membership",
+		"organization",
+		"pull_request",
+		"pull_request_review",
+		"pull_request_review_comment",
+		"push",
+		"release",
+		"repository",
+		"status",
+		"team",
+		"workflow_job",
+		"workflow_run"
+	]
+}
