@@ -434,14 +434,13 @@ describe("mirrored repository", () => {
 					state.storage.sql.exec("UPDATE git_mirror SET due_at = 1 WHERE due_at IS NOT NULL");
 				});
 				const mirrorStatus = async () => (await stub.getStatus())?.gitMirror ?? null;
-				if (!(await runDurableObjectAlarm(stub))) {
-					// Work without a delay starts by itself; wait for that run instead.
-					await vi.waitFor(async () => {
-						expect(["pending", "syncing", "removing"]).not.toContain(
-							(await mirrorStatus())?.status,
-						);
-					});
-				}
+				const fired = await runDurableObjectAlarm(stub);
+				// Work without a delay starts by itself, and stopping background sync can re-arm the alarm
+				// meanwhile. So even an alarm fired here may not be the run in progress; wait for that one.
+				const unfinished = fired ? ["syncing", "removing"] : ["pending", "syncing", "removing"];
+				await vi.waitFor(async () => {
+					expect(unfinished).not.toContain((await mirrorStatus())?.status);
+				});
 				return mirrorStatus();
 			},
 		};
