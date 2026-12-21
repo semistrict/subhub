@@ -103,6 +103,14 @@ pnpm run dev           # run locally with `cf dev`
 pnpm run build         # build with `cf build`
 ```
 
+## CI and Deploys
+
+`.github/workflows/ci.yml` runs check, test and build on every pull request and on `main`. When they pass on `main`, it deploys to <https://subhub.semistrict.com>.
+
+- `CLOUDFLARE_API_TOKEN` (secret) and `CLOUDFLARE_ACCOUNT_ID` (variable) belong to the `production` environment, which only `main` can use.
+- The Worker's own secrets are not in CI; a deploy leaves them as they are.
+- Active Durable Objects switch to the new code at once, so the new Worker never calls RPC methods that old objects lack.
+
 ## Endpoints
 
 - `POST /webhooks/github` — GitHub App webhook receiver (HMAC-SHA256 verified, streamed to Basin Pipelines, idempotent by `X-GitHub-Delivery`)

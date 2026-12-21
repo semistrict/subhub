@@ -5,6 +5,7 @@ import type { WebhookStreamRecord } from "./src/types.ts";
 export default defineConfig(({ mode }) => ({
 	worker: {
 		name: "subhub",
+		domains: ["subhub.semistrict.com"],
 		compatibilityDate: "2026-12-21",
 		entrypoint,
 		// GitHub delivers webhooks to the workers.dev URL; previews would expose old versions with live secrets.
