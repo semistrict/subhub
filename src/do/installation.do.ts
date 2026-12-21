@@ -6,6 +6,14 @@ import installationMigrations from "../../drizzle/installation/migrations.js";
 import * as schema from "../db/installation.schema.ts";
 import { buildApiKeyToken, sha256Hex, signGitHubAppJwt } from "../lib/crypto.ts";
 import { callUpstreamGitHub } from "../lib/github.ts";
+import {
+	type AnyRecord,
+	asNumber,
+	asRecord,
+	asRecords,
+	asString,
+	parseRepoIdentity,
+} from "../lib/payload.ts";
 import type {
 	ApiKeyScope,
 	ApiKeySummary,
@@ -14,45 +22,6 @@ import type {
 	RepoResolution,
 	WebhookAck,
 } from "../types.ts";
-
-type AnyRecord = Record<string, unknown>;
-
-function asRecord(value: unknown): AnyRecord | null {
-	return value !== null && typeof value === "object" && !Array.isArray(value)
-		? (value as AnyRecord)
-		: null;
-}
-
-function asString(value: unknown): string | null {
-	return typeof value === "string" ? value : null;
-}
-
-function asNumber(value: unknown): number | null {
-	return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function parseRepoNames(repo: AnyRecord): {
-	repoId: number;
-	owner: string;
-	name: string;
-	fullName: string;
-} | null {
-	const repoId = asNumber(repo.id);
-	const fullNameRaw = asString(repo.full_name);
-	const nameRaw = asString(repo.name);
-	const ownerObj = asRecord(repo.owner);
-	const ownerRaw = asString(ownerObj?.login) ?? (fullNameRaw ? fullNameRaw.split("/")[0] : null);
-	if (repoId === null || !ownerRaw || !nameRaw) {
-		return null;
-	}
-	const fullName = (fullNameRaw ?? `${ownerRaw}/${nameRaw}`).toLowerCase();
-	return {
-		repoId,
-		owner: ownerRaw.toLowerCase(),
-		name: nameRaw.toLowerCase(),
-		fullName,
-	};
-}
 
 export class InstallationDO extends DurableObject<Env> {
 	private readonly db: DrizzleSqliteDODatabase<typeof schema>;
@@ -291,13 +260,12 @@ export class InstallationDO extends DurableObject<Env> {
 	}
 
 	private upsertRepositoryRecord(repoPayload: AnyRecord): RepoResolution | null {
-		const parsed = parseRepoNames(repoPayload);
+		const parsed = parseRepoIdentity(repoPayload);
 		if (!parsed) {
 			return null;
 		}
 		const now = Date.now();
 		const isPrivate = repoPayload.private === true;
-		const defaultBranch = asString(repoPayload.default_branch);
 		const archived = repoPayload.archived === true;
 
 		const existing = this.db
@@ -305,6 +273,8 @@ export class InstallationDO extends DurableObject<Env> {
 			.from(schema.repositories)
 			.where(eq(schema.repositories.repoId, parsed.repoId))
 			.get();
+		// Installation webhooks omit `default_branch`; do not forget one already known.
+		const defaultBranch = asString(repoPayload.default_branch) ?? existing?.defaultBranch ?? null;
 
 		// Preserve old full_name as a rename alias so stale URLs keep routing to the immutable repoId
 		if (existing && existing.fullName !== parsed.fullName) {
@@ -512,27 +482,23 @@ export class InstallationDO extends DurableObject<Env> {
 					.run();
 			}
 
-			const repos = Array.isArray(payload.repositories) ? payload.repositories : [];
-			for (const entry of repos) {
-				const rec = asRecord(entry);
-				if (rec) {
-					this.upsertRepositoryRecord(rec);
+			if (action === "deleted") {
+				this.db
+					.update(schema.repositories)
+					.set({ removedAt: now, updatedAt: now })
+					.where(isNull(schema.repositories.removedAt))
+					.run();
+			} else {
+				for (const repo of asRecords(payload.repositories)) {
+					this.upsertRepositoryRecord(repo);
 				}
 			}
 		} else if (event === "installation_repositories") {
-			const added = Array.isArray(payload.repositories_added) ? payload.repositories_added : [];
-			for (const entry of added) {
-				const rec = asRecord(entry);
-				if (rec) {
-					this.upsertRepositoryRecord(rec);
-				}
+			for (const repo of asRecords(payload.repositories_added)) {
+				this.upsertRepositoryRecord(repo);
 			}
-			const removed = Array.isArray(payload.repositories_removed)
-				? payload.repositories_removed
-				: [];
-			for (const entry of removed) {
-				const rec = asRecord(entry);
-				const repoId = asNumber(rec?.id);
+			for (const repo of asRecords(payload.repositories_removed)) {
+				const repoId = asNumber(repo.id);
 				if (repoId !== null) {
 					this.db
 						.update(schema.repositories)

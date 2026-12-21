@@ -20,6 +20,9 @@ export default defineConfig(({ mode }) => ({
 		},
 		env: {
 			GITHUB_API_ORIGIN: bindings.text("https://api.github.com"),
+			GITHUB_GIT_ORIGIN: bindings.text(
+				mode === "test" ? "https://github.test" : "https://github.com",
+			),
 			// Basin Pipelines stream -> R2 Iceberg table (Basin Catalog).
 			// Replace streamId with the stream ID printed by `cf pipelines streams list` after provisioning.
 			WEBHOOK_STREAM:
@@ -35,7 +38,7 @@ export default defineConfig(({ mode }) => ({
 			BASIN_TABLE: bindings.text("subhub.github_webhooks_v1"),
 			BASIN_ACCOUNT_ID: mode === "test" ? bindings.text("test-account-id") : bindings.secret(),
 			BASIN_SQL_TOKEN: mode === "test" ? bindings.text("test-basin-sql-token") : bindings.secret(),
-			ARTIFACTS: mode === "test" ? false : bindings.artifacts({ namespace: "subhub" }),
+			ARTIFACTS: bindings.artifacts({ namespace: "subhub", dev: { remote: false } }),
 			GITHUB_APP_ID: mode === "test" ? bindings.text("123456") : bindings.secret(),
 			GITHUB_APP_PRIVATE_KEY: mode === "test" ? bindings.text("") : bindings.secret(),
 			GITHUB_WEBHOOK_SECRET:

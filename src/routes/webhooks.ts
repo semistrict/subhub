@@ -1,6 +1,14 @@
 import { exports } from "cloudflare:workers";
 import { installationDoName, repoCiDoName, repoDoName } from "../lib/auth.ts";
 import { verifyGitHubWebhookSignature } from "../lib/crypto.ts";
+import {
+	type AnyRecord,
+	asNumber,
+	asRecord,
+	asRecords,
+	asString,
+	parseRepoIdentity,
+} from "../lib/payload.ts";
 import { archiveWebhookToBasin, extractWebhookHeaders } from "../lib/webhook-archive.ts";
 import type { WebhookAck } from "../types.ts";
 
@@ -38,20 +46,59 @@ const REPO_EVENTS = new Set([
 	"delete",
 ]);
 
-type AnyRecord = Record<string, unknown>;
+/** Spreads the first sync of a large installation so its repositories do not all start at once. */
+const MIRROR_ENROLL_JITTER_MS = 30_000;
+const MIRROR_FANOUT_BATCH = 25;
 
-function asRecord(value: unknown): AnyRecord | null {
-	return value !== null && typeof value === "object" && !Array.isArray(value)
-		? (value as AnyRecord)
-		: null;
-}
+/**
+ * Starts mirroring repositories an installation gained and drops the mirrors of those it lost.
+ * Both are idempotent, so a redelivered webhook can finish a fan-out that failed part-way.
+ */
+async function updateMirroredRepositories(
+	installationId: number,
+	event: string,
+	payload: AnyRecord,
+): Promise<void> {
+	let gained: AnyRecord[] = [];
+	let lost: AnyRecord[] = [];
+	if (event === "installation" && payload.action === "created") {
+		gained = asRecords(payload.repositories);
+	} else if (event === "installation" && payload.action === "deleted") {
+		lost = asRecords(payload.repositories);
+	} else if (event === "installation_repositories") {
+		gained = asRecords(payload.repositories_added);
+		lost = asRecords(payload.repositories_removed);
+	} else if (event === "repository" && payload.action === "created") {
+		gained = asRecords([payload.repository]);
+	}
 
-function asString(value: unknown): string | null {
-	return typeof value === "string" ? value : null;
-}
+	const enroll = async (repo: AnyRecord): Promise<void> => {
+		const identity = parseRepoIdentity(repo);
+		if (!identity) {
+			return;
+		}
+		const stub = exports.RepoDO.getByName(repoDoName(installationId, identity.repoId));
+		await stub.ensureInitialized({
+			installationId,
+			...identity,
+			defaultBranch: asString(repo.default_branch),
+		});
+		await stub.requestGitMirror(Math.random() * MIRROR_ENROLL_JITTER_MS);
+	};
+	const drop = async (repo: AnyRecord): Promise<void> => {
+		const repoId = asNumber(repo.id);
+		if (repoId !== null) {
+			await exports.RepoDO.getByName(repoDoName(installationId, repoId)).removeGitMirror();
+		}
+	};
 
-function asNumber(value: unknown): number | null {
-	return typeof value === "number" && Number.isFinite(value) ? value : null;
+	const tasks = [
+		...gained.map((repo) => () => enroll(repo)),
+		...lost.map((repo) => () => drop(repo)),
+	];
+	for (let start = 0; start < tasks.length; start += MIRROR_FANOUT_BATCH) {
+		await Promise.all(tasks.slice(start, start + MIRROR_FANOUT_BATCH).map((task) => task()));
+	}
 }
 
 export interface WebhookDispatchResult {
@@ -157,6 +204,7 @@ export async function dispatchGitHubWebhook(params: {
 	}
 
 	const results = await Promise.all(dispatches);
+	await updateMirroredRepositories(installationId, params.event, payload);
 	return {
 		ok: true,
 		deliveryId: params.deliveryId,

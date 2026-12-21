@@ -217,6 +217,30 @@ export async function handleAdminRequest(request: Request, env: Env, url: URL): 
 		return Response.json({ ok: true, installationId, repoId: repo.repoId, ...scheduled });
 	}
 
+	// POST /_subhub/installations/:id/repos/:owner/:repo/mirror-git
+	const mirrorMatch = /^\/_subhub\/installations\/(\d+)\/repos\/([^/]+)\/([^/]+)\/mirror-git$/.exec(
+		path,
+	);
+	if (mirrorMatch && request.method === "POST") {
+		const installationId = Number(mirrorMatch[1]);
+		const fullName = `${mirrorMatch[2]}/${mirrorMatch[3]}`.toLowerCase();
+		const instStub = exports.InstallationDO.getByName(installationDoName(installationId));
+		const repo = await instStub.resolveRepo(fullName);
+		if (!repo) {
+			return Response.json({ error: "Repository not found in installation" }, { status: 404 });
+		}
+		const repoStub = exports.RepoDO.getByName(repoDoName(installationId, repo.repoId));
+		await repoStub.ensureInitialized({ installationId, ...repo });
+		const gitMirror = await repoStub.requestGitMirror(0, { force: true });
+		if (!gitMirror) {
+			return Response.json({ error: "No ARTIFACTS binding is configured" }, { status: 503 });
+		}
+		return Response.json(
+			{ ok: true, installationId, repoId: repo.repoId, gitMirror },
+			{ status: 202 },
+		);
+	}
+
 	// GET /_subhub/installations/:id/repos/:owner/:repo/status
 	const statusMatch = /^\/_subhub\/installations\/(\d+)\/repos\/([^/]+)\/([^/]+)\/status$/.exec(
 		path,

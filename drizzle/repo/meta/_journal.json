@@ -8,6 +8,13 @@
 			"when": 1797845759465,
 			"tag": "0000_sticky_aqueduct",
 			"breakpoints": true
+		},
+		{
+			"idx": 1,
+			"version": "6",
+			"when": 1797888342485,
+			"tag": "0001_git_mirror",
+			"breakpoints": true
 		}
 	]
 }

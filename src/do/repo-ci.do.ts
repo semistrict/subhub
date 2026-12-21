@@ -5,26 +5,11 @@ import { drizzle, type DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlit
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import repoCiMigrations from "../../drizzle/repo-ci/migrations.js";
 import * as schema from "../db/repo-ci.schema.ts";
+import { asNumber, asRecord, asString } from "../lib/payload.ts";
 import type { RepoCiStatusSnapshot, WebhookAck } from "../types.ts";
 
 const CI_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
-
-type AnyRecord = Record<string, unknown>;
-
-function asRecord(value: unknown): AnyRecord | null {
-	return value !== null && typeof value === "object" && !Array.isArray(value)
-		? (value as AnyRecord)
-		: null;
-}
-
-function asString(value: unknown): string | null {
-	return typeof value === "string" ? value : null;
-}
-
-function asNumber(value: unknown): number | null {
-	return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
 
 export class RepoCiDO extends DurableObject<Env> {
 	private readonly db: DrizzleSqliteDODatabase<typeof schema>;

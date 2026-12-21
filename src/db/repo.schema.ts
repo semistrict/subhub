@@ -18,6 +18,7 @@ export const repoState = sqliteTable("repo_state", {
 	backfillCursorJson: text("backfill_cursor_json"),
 	lastWebhookAt: integer("last_webhook_at"),
 	lastReconciledAt: integer("last_reconciled_at"),
+	reconcileDueAt: integer("reconcile_due_at"),
 	updatedAt: integer("updated_at").notNull(),
 });
 
@@ -139,6 +140,28 @@ export const gitRefs = sqliteTable("git_refs", {
 	objectType: text("object_type").notNull().default("commit"),
 	isProtected: integer("is_protected", { mode: "boolean" }).notNull().default(false),
 	payloadJson: text("payload_json").notNull(),
+	updatedAt: integer("updated_at").notNull(),
+});
+
+export type GitMirrorStatus =
+	| "pending"
+	| "importing"
+	| "syncing"
+	| "ready"
+	| "failed"
+	| "too_large"
+	| "removing";
+
+/** Sync state of this repository's Artifacts mirror (at most one row; none until requested). */
+export const gitMirror = sqliteTable("git_mirror", {
+	id: integer("id").primaryKey(),
+	status: text("status").$type<GitMirrorStatus>().notNull(),
+	requestedAt: integer("requested_at").notNull(),
+	dueAt: integer("due_at"),
+	attempts: integer("attempts").notNull().default(0),
+	lastSyncedSha: text("last_synced_sha"),
+	lastSyncedAt: integer("last_synced_at"),
+	lastError: text("last_error"),
 	updatedAt: integer("updated_at").notNull(),
 });
 

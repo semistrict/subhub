@@ -6,12 +6,6 @@ import {
 	repoCiDoName,
 	repoDoName,
 } from "../lib/auth.ts";
-import {
-	readBlobFromArtifacts,
-	readCommitsFromArtifacts,
-	readContentFromArtifacts,
-	readTreeFromArtifacts,
-} from "../lib/git-mirror.ts";
 import { callUpstreamGitHub } from "../lib/github.ts";
 import {
 	buildLinkHeader,
@@ -21,29 +15,10 @@ import {
 	jsonArrayBody,
 	parsePagination,
 } from "../lib/pagination.ts";
-
-const SHA_PATTERN = /^[0-9a-f]{40}$/i;
+import { resolveRef, serveGitContent } from "./git-content.ts";
 
 function isWriteMethod(method: string): boolean {
 	return method === "POST" || method === "PATCH" || method === "PUT" || method === "DELETE";
-}
-
-async function resolveShaForRef(
-	repoStub: DurableObjectStub<import("../do/repo.do.ts").RepoDO>,
-	ref: string,
-): Promise<string> {
-	if (SHA_PATTERN.test(ref)) {
-		return ref;
-	}
-	const headRef = await repoStub.getRef(`refs/heads/${ref}`);
-	if (headRef?.object.sha) {
-		return headRef.object.sha;
-	}
-	const tagRef = await repoStub.getRef(`refs/tags/${ref}`);
-	if (tagRef?.object.sha) {
-		return tagRef.object.sha;
-	}
-	return ref;
 }
 
 async function proxyWithEtagCache(params: {
@@ -324,7 +299,8 @@ export async function handleGitHubApiRequest(
 			// GET /repos/:owner/:repo/commits/:ref/check-runs
 			const checkRunsMatch = /^\/commits\/([^/]+)\/check-runs$/.exec(subPath);
 			if (checkRunsMatch) {
-				const sha = await resolveShaForRef(repoStub, decodeURIComponent(checkRunsMatch[1]));
+				const ref = decodeURIComponent(checkRunsMatch[1]);
+				const sha = (await resolveRef(repoStub, ref)) ?? ref;
 				const result = await ciStub.listCheckRunsForRef(sha, {
 					checkName: url.searchParams.get("check_name") ?? undefined,
 					status: url.searchParams.get("status") ?? undefined,
@@ -353,7 +329,8 @@ export async function handleGitHubApiRequest(
 			// GET /repos/:owner/:repo/commits/:ref/check-suites
 			const checkSuitesMatch = /^\/commits\/([^/]+)\/check-suites$/.exec(subPath);
 			if (checkSuitesMatch) {
-				const sha = await resolveShaForRef(repoStub, decodeURIComponent(checkSuitesMatch[1]));
+				const ref = decodeURIComponent(checkSuitesMatch[1]);
+				const sha = (await resolveRef(repoStub, ref)) ?? ref;
 				const result = await ciStub.listCheckSuitesForRef(sha, { offset, limit: perPage });
 				return githubRawJsonResponse(
 					`{"total_count":${result.totalCount},"check_suites":${jsonArrayBody(result.itemsJson)}}`,
@@ -367,7 +344,8 @@ export async function handleGitHubApiRequest(
 			// GET /repos/:owner/:repo/commits/:ref/status
 			const combinedStatusMatch = /^\/commits\/([^/]+)\/status$/.exec(subPath);
 			if (combinedStatusMatch) {
-				const sha = await resolveShaForRef(repoStub, decodeURIComponent(combinedStatusMatch[1]));
+				const ref = decodeURIComponent(combinedStatusMatch[1]);
+				const sha = (await resolveRef(repoStub, ref)) ?? ref;
 				const combinedJson = await ciStub.getCombinedStatusJson(sha);
 				return githubRawJsonResponse(combinedJson, { cacheStatus: "HIT" });
 			}
@@ -434,57 +412,23 @@ export async function handleGitHubApiRequest(
 
 			// ── Git content slice (Cloudflare Artifacts first, ETag cache fallback) ──
 
-			const contentsMatch = /^\/contents\/(.+)$/.exec(subPath);
-			if (contentsMatch) {
-				const ref = url.searchParams.get("ref") ?? authResult.repo.defaultBranch ?? "HEAD";
-				const fileJson = await readContentFromArtifacts(env.ARTIFACTS, {
+			const gitContent = await serveGitContent({
+				request,
+				url,
+				subPath,
+				repoStub,
+				target: {
+					artifacts: env.ARTIFACTS,
 					installationId,
 					repoId,
 					owner,
 					repo: repoName,
-					ref,
-					path: decodeURIComponent(contentsMatch[1]),
-				});
-				if (fileJson) {
-					return githubJsonResponse(fileJson, { cacheStatus: "ARTIFACTS" });
-				}
-			}
-
-			const treeMatch = /^\/git\/trees\/([0-9a-f]{40})$/i.exec(subPath);
-			if (treeMatch) {
-				const treeJson = await readTreeFromArtifacts(env.ARTIFACTS, {
-					installationId,
-					repoId,
-					sha: treeMatch[1].toLowerCase(),
-				});
-				if (treeJson) {
-					return githubJsonResponse(treeJson, { cacheStatus: "ARTIFACTS" });
-				}
-			}
-
-			const blobMatch = /^\/git\/blobs\/([0-9a-f]{40})$/i.exec(subPath);
-			if (blobMatch) {
-				const blobJson = await readBlobFromArtifacts(env.ARTIFACTS, {
-					installationId,
-					repoId,
-					sha: blobMatch[1].toLowerCase(),
-				});
-				if (blobJson) {
-					return githubJsonResponse(blobJson, { cacheStatus: "ARTIFACTS" });
-				}
-			}
-
-			if (subPath === "/commits") {
-				const commits = await readCommitsFromArtifacts(env.ARTIFACTS, {
-					installationId,
-					repoId,
-					ref: url.searchParams.get("sha") ?? authResult.repo.defaultBranch ?? undefined,
-					limit: perPage,
-					offset,
-				});
-				if (commits) {
-					return githubJsonResponse(commits, { cacheStatus: "ARTIFACTS" });
-				}
+					isPrivate: authResult.repo.isPrivate,
+					defaultBranch: authResult.repo.defaultBranch,
+				},
+			});
+			if (gitContent) {
+				return gitContent;
 			}
 		}
 
