@@ -63,7 +63,7 @@ Sink creation fails with error 1012 if the sink token has catalog access only on
 
 ## GitHub App and Deployment
 
-[`github/app-manifest.json`](github/app-manifest.json) defines the GitHub App: webhook URL, read-only permissions, and subscribed events. Register it with GitHub's [App manifest flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest), which returns the App ID, private key, and webhook secret. Proxied writes (`POST`/`PATCH`/`PUT`/`DELETE`) need the matching permissions raised to `write`.
+[`github/app-manifest.json`](github/app-manifest.json) defines the GitHub App: webhook URL, read-only permissions, and subscribed events. Register it with GitHub's [App manifest flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest), which returns the App ID, private key, and webhook secret. GitHub sends its first `ping` before that secret can be deployed, so it fails with 401; redeliver it after deploying. Proxied writes (`POST`/`PATCH`/`PUT`/`DELETE`) need the matching permissions raised to `write`.
 
 `cf deploy` requires every secret in `cloudflare.config.ts` on the first deploy. Pass them as JSON; later deploys keep secrets that the file leaves out:
 
