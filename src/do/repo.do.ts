@@ -8,8 +8,14 @@ import * as schema from "../db/repo.schema.ts";
 import { installationDoName } from "../lib/auth.ts";
 import { artifactRepoName } from "../lib/git-mirror.ts";
 import { basicAuthorization, type GitRefListing } from "../lib/git-protocol.ts";
-import { callUpstreamGitHub, shouldBackoffBackgroundSync } from "../lib/github.ts";
-import { type AnyRecord, asNumber, asRecord, asString } from "../lib/payload.ts";
+import {
+	callUpstreamGitHub,
+	normalizeRepositoryPayload,
+	shouldBackoffBackgroundSync,
+	type UpstreamGitHubResponse,
+} from "../lib/github.ts";
+import { type AnyRecord, asNumber, asRecord, asString } from "../lib/json.ts";
+import { pickSharedIssueFields, resolveWriteThrough } from "../lib/write-through.ts";
 import type {
 	CachedHttpResponse,
 	GitMirrorSnapshot,
@@ -219,7 +225,7 @@ export class RepoDO extends DurableObject<Env> {
 				githubId,
 				state: asString(pr.state) ?? "open",
 				draft: pr.draft === true,
-				merged: pr.merged === true || pr.merged_at !== null,
+				merged: pr.merged === true || asString(pr.merged_at) !== null,
 				headRef: asString(head?.ref),
 				headSha: asString(head?.sha),
 				headLabel: asString(head?.label)?.toLowerCase() ?? null,
@@ -237,7 +243,7 @@ export class RepoDO extends DurableObject<Env> {
 					githubId,
 					state: asString(pr.state) ?? "open",
 					draft: pr.draft === true,
-					merged: pr.merged === true || pr.merged_at !== null,
+					merged: pr.merged === true || asString(pr.merged_at) !== null,
 					headRef: asString(head?.ref),
 					headSha: asString(head?.sha),
 					headLabel: asString(head?.label)?.toLowerCase() ?? null,
@@ -274,6 +280,14 @@ export class RepoDO extends DurableObject<Env> {
 		}
 		const nowIso = new Date().toISOString();
 		const updatedAt = asString(comment.updated_at) ?? nowIso;
+		const existing = this.db
+			.select({ updatedAt: schema.issueComments.updatedAt })
+			.from(schema.issueComments)
+			.where(eq(schema.issueComments.commentId, commentId))
+			.get();
+		if (!isNewerOrEqual(updatedAt, existing?.updatedAt)) {
+			return;
+		}
 		const user = asRecord(comment.user);
 
 		this.db
@@ -303,6 +317,9 @@ export class RepoDO extends DurableObject<Env> {
 		if (reviewId === null) {
 			return;
 		}
+		// Webhooks send `approved` where the REST API has `APPROVED`; serve the REST form
+		const state = asString(review.state)?.toUpperCase() ?? "COMMENTED";
+		const payloadJson = JSON.stringify({ ...review, state });
 		const user = asRecord(review.user);
 		this.db
 			.insert(schema.prReviews)
@@ -310,18 +327,18 @@ export class RepoDO extends DurableObject<Env> {
 				reviewId,
 				prNumber,
 				authorLogin: asString(user?.login)?.toLowerCase() ?? null,
-				state: asString(review.state) ?? "COMMENTED",
+				state,
 				submittedAt: asString(review.submitted_at),
-				payloadJson: JSON.stringify(review),
+				payloadJson,
 			})
 			.onConflictDoUpdate({
 				target: schema.prReviews.reviewId,
 				set: {
 					prNumber,
 					authorLogin: asString(user?.login)?.toLowerCase() ?? null,
-					state: asString(review.state) ?? "COMMENTED",
+					state,
 					submittedAt: asString(review.submitted_at),
-					payloadJson: JSON.stringify(review),
+					payloadJson,
 				},
 			})
 			.run();
@@ -333,6 +350,15 @@ export class RepoDO extends DurableObject<Env> {
 			return;
 		}
 		const nowIso = new Date().toISOString();
+		const updatedAt = asString(comment.updated_at) ?? nowIso;
+		const existing = this.db
+			.select({ updatedAt: schema.prReviewComments.updatedAt })
+			.from(schema.prReviewComments)
+			.where(eq(schema.prReviewComments.commentId, commentId))
+			.get();
+		if (!isNewerOrEqual(updatedAt, existing?.updatedAt)) {
+			return;
+		}
 		const user = asRecord(comment.user);
 		this.db
 			.insert(schema.prReviewComments)
@@ -343,7 +369,7 @@ export class RepoDO extends DurableObject<Env> {
 				path: asString(comment.path),
 				authorLogin: asString(user?.login)?.toLowerCase() ?? null,
 				createdAt: asString(comment.created_at) ?? nowIso,
-				updatedAt: asString(comment.updated_at) ?? nowIso,
+				updatedAt,
 				payloadJson: JSON.stringify(comment),
 			})
 			.onConflictDoUpdate({
@@ -351,7 +377,7 @@ export class RepoDO extends DurableObject<Env> {
 				set: {
 					reviewId: asNumber(comment.pull_request_review_id),
 					path: asString(comment.path),
-					updatedAt: asString(comment.updated_at) ?? nowIso,
+					updatedAt,
 					payloadJson: JSON.stringify(comment),
 				},
 			})
@@ -527,7 +553,7 @@ export class RepoDO extends DurableObject<Env> {
 					name,
 					fullName,
 					defaultBranch: asString(repoObj.default_branch),
-					payloadJson: JSON.stringify(repoObj),
+					payloadJson: JSON.stringify(normalizeRepositoryPayload(repoObj)),
 				});
 			}
 		}
@@ -538,6 +564,10 @@ export class RepoDO extends DurableObject<Env> {
 				const num = asNumber(issue.number);
 				if (action === "deleted" && num !== null) {
 					this.db.delete(schema.issues).where(eq(schema.issues.number, num)).run();
+					this.db
+						.delete(schema.issueComments)
+						.where(eq(schema.issueComments.issueNumber, num))
+						.run();
 				} else {
 					this.upsertIssueRow(issue);
 				}
@@ -552,10 +582,7 @@ export class RepoDO extends DurableObject<Env> {
 			if (comment && issueNumber !== null) {
 				const commentId = asNumber(comment.id);
 				if (action === "deleted" && commentId !== null) {
-					this.db
-						.delete(schema.issueComments)
-						.where(eq(schema.issueComments.commentId, commentId))
-						.run();
+					this.deleteIssueComment(commentId);
 				} else {
 					this.upsertIssueCommentRow(issueNumber, comment);
 				}
@@ -582,10 +609,7 @@ export class RepoDO extends DurableObject<Env> {
 			if (comment && prNumber !== null) {
 				const commentId = asNumber(comment.id);
 				if (action === "deleted" && commentId !== null) {
-					this.db
-						.delete(schema.prReviewComments)
-						.where(eq(schema.prReviewComments.commentId, commentId))
-						.run();
+					this.deletePrReviewComment(commentId);
 				} else {
 					this.upsertPrReviewCommentRow(prNumber, comment);
 				}
@@ -595,12 +619,12 @@ export class RepoDO extends DurableObject<Env> {
 			if (label) {
 				const name = asString(label.name);
 				if (action === "deleted" && name) {
-					this.db.delete(schema.labels).where(eq(schema.labels.name, name)).run();
+					this.deleteLabel(name);
 				} else {
 					const changes = asRecord(payload.changes);
 					const oldName = asString(asRecord(changes?.name)?.from);
 					if (action === "edited" && oldName && oldName !== name) {
-						this.db.delete(schema.labels).where(eq(schema.labels.name, oldName)).run();
+						this.deleteLabel(oldName);
 					}
 					this.upsertLabelRow(label);
 				}
@@ -610,7 +634,7 @@ export class RepoDO extends DurableObject<Env> {
 			if (release) {
 				const releaseId = asNumber(release.id);
 				if (action === "deleted" && releaseId !== null) {
-					this.db.delete(schema.releases).where(eq(schema.releases.releaseId, releaseId)).run();
+					this.deleteRelease(releaseId);
 				} else {
 					this.upsertReleaseRow(release);
 				}
@@ -620,7 +644,7 @@ export class RepoDO extends DurableObject<Env> {
 			const after = asString(payload.after);
 			if (ref && after) {
 				if (payload.deleted === true || /^0{40}$/.test(after)) {
-					this.db.delete(schema.gitRefs).where(eq(schema.gitRefs.ref, ref)).run();
+					this.deleteRef(ref);
 				} else {
 					this.upsertRefRow(ref, after);
 				}
@@ -638,7 +662,7 @@ export class RepoDO extends DurableObject<Env> {
 			const refName = asString(payload.ref);
 			if (refType && refName) {
 				const fullRef = refType === "tag" ? `refs/tags/${refName}` : `refs/heads/${refName}`;
-				this.db.delete(schema.gitRefs).where(eq(schema.gitRefs.ref, fullRef)).run();
+				this.deleteRef(fullRef);
 			}
 		}
 
@@ -652,60 +676,114 @@ export class RepoDO extends DurableObject<Env> {
 		return { accepted: true, duplicate: false, event, action };
 	}
 
+	/** Overlays `fields` on a stored PR, if there is one, leaving `updated_at` alone unless given. */
+	private patchPullRequest(number: number, fields: AnyRecord): void {
+		const row = this.db
+			.select({ payloadJson: schema.pullRequests.payloadJson })
+			.from(schema.pullRequests)
+			.where(eq(schema.pullRequests.number, number))
+			.get();
+		if (row) {
+			this.upsertPullRequestRow({ ...(JSON.parse(row.payloadJson) as AnyRecord), ...fields });
+		}
+	}
+
+	private applyIssueMutation(issue: AnyRecord): void {
+		const number = asNumber(issue.number);
+		if (issue.pull_request && number !== null) {
+			this.patchPullRequest(number, pickSharedIssueFields(issue));
+		}
+		this.upsertIssueRow(issue);
+	}
+
+	private deleteLabel(name: string): void {
+		// GitHub label names are case-insensitive
+		this.db
+			.delete(schema.labels)
+			.where(sql`lower(${schema.labels.name}) = ${name.toLowerCase()}`)
+			.run();
+	}
+
+	private deleteIssueComment(commentId: number): void {
+		this.db.delete(schema.issueComments).where(eq(schema.issueComments.commentId, commentId)).run();
+	}
+
+	private deletePrReviewComment(commentId: number): void {
+		this.db
+			.delete(schema.prReviewComments)
+			.where(eq(schema.prReviewComments.commentId, commentId))
+			.run();
+	}
+
+	private deleteRelease(releaseId: number): void {
+		this.db.delete(schema.releases).where(eq(schema.releases.releaseId, releaseId)).run();
+	}
+
+	private deleteRef(ref: string): void {
+		this.db.delete(schema.gitRefs).where(eq(schema.gitRefs.ref, ref)).run();
+	}
+
+	/** Eagerly mirrors a mutation upstream accepted, so the caller can read its own write. */
 	async applyWriteThrough(
 		method: string,
 		repoRelativePath: string,
 		responseBody: string,
 	): Promise<void> {
-		if (!responseBody) {
+		const effect = resolveWriteThrough(method, repoRelativePath, responseBody);
+		if (!effect) {
 			return;
 		}
-		let parsed: AnyRecord | null = null;
-		try {
-			parsed = asRecord(JSON.parse(responseBody));
-		} catch {
-			return;
-		}
-		if (!parsed) {
-			return;
-		}
-
-		const upper = method.toUpperCase();
-		if (upper === "DELETE") {
-			const labelMatch = /^\/labels\/([^/]+)$/.exec(repoRelativePath);
-			if (labelMatch) {
+		switch (effect.kind) {
+			case "upsert-issue":
+				return this.applyIssueMutation(effect.issue);
+			case "patch-issue": {
+				const stored = await this.getIssueJson(effect.number);
+				if (stored) {
+					this.applyIssueMutation({ ...(JSON.parse(stored) as AnyRecord), ...effect.fields });
+				}
+				return;
+			}
+			case "upsert-issue-comment":
+				return this.upsertIssueCommentRow(effect.issueNumber, effect.comment);
+			case "delete-issue-comment":
+				return this.deleteIssueComment(effect.commentId);
+			case "upsert-pull":
+				return this.upsertPullRequestRow(effect.pull);
+			case "patch-pull":
+				return this.patchPullRequest(effect.number, effect.fields);
+			case "upsert-review":
+				return this.upsertPrReviewRow(effect.prNumber, effect.review);
+			case "delete-review":
 				this.db
-					.delete(schema.labels)
-					.where(eq(schema.labels.name, decodeURIComponent(labelMatch[1])))
+					.delete(schema.prReviews)
+					.where(eq(schema.prReviews.reviewId, effect.reviewId))
 					.run();
-			}
-			return;
-		}
-
-		if (/^\/issues(?:\/\d+)?$/.test(repoRelativePath)) {
-			this.upsertIssueRow(parsed);
-		} else if (/^\/issues\/(\d+)\/comments$/.test(repoRelativePath)) {
-			const m = /^\/issues\/(\d+)\/comments$/.exec(repoRelativePath);
-			if (m) {
-				this.upsertIssueCommentRow(Number(m[1]), parsed);
-			}
-		} else if (/^\/pulls(?:\/\d+)?$/.test(repoRelativePath)) {
-			this.upsertPullRequestRow(parsed);
-		} else if (/^\/pulls\/(\d+)\/reviews$/.test(repoRelativePath)) {
-			const m = /^\/pulls\/(\d+)\/reviews$/.exec(repoRelativePath);
-			if (m) {
-				this.upsertPrReviewRow(Number(m[1]), parsed);
-			}
-		} else if (/^\/labels(?:\/[^/]+)?$/.test(repoRelativePath)) {
-			this.upsertLabelRow(parsed);
-		} else if (/^\/releases(?:\/\d+)?$/.test(repoRelativePath)) {
-			this.upsertReleaseRow(parsed);
-		} else if (repoRelativePath === "" || repoRelativePath === "/") {
-			this.db
-				.update(schema.repoState)
-				.set({ payloadJson: responseBody, updatedAt: Date.now() })
-				.where(eq(schema.repoState.id, 1))
-				.run();
+				return;
+			case "upsert-review-comment":
+				return this.upsertPrReviewCommentRow(effect.prNumber, effect.comment);
+			case "delete-review-comment":
+				return this.deletePrReviewComment(effect.commentId);
+			case "upsert-label":
+				if (effect.previousName) {
+					this.deleteLabel(effect.previousName);
+				}
+				return this.upsertLabelRow(effect.label);
+			case "delete-label":
+				return this.deleteLabel(effect.name);
+			case "upsert-release":
+				return this.upsertReleaseRow(effect.release);
+			case "delete-release":
+				return this.deleteRelease(effect.releaseId);
+			case "upsert-ref":
+				return this.upsertRefRow(effect.ref, effect.sha);
+			case "delete-ref":
+				return this.deleteRef(effect.ref);
+			case "update-repo":
+				this.db
+					.update(schema.repoState)
+					.set({ payloadJson: JSON.stringify(effect.repo), updatedAt: Date.now() })
+					.where(eq(schema.repoState.id, 1))
+					.run();
 		}
 	}
 
@@ -1053,6 +1131,7 @@ export class RepoDO extends DurableObject<Env> {
 					contentType: entry.contentType,
 					headersJson: JSON.stringify(entry.headers),
 					body: entry.body,
+					cachedAt: now,
 					revalidatedAt: now,
 				},
 			})
@@ -1204,7 +1283,7 @@ export class RepoDO extends DurableObject<Env> {
 		});
 	}
 
-	private setReconcileDueAt(reconcileDueAt: number | null): void {
+	private setReconcileDueAt(reconcileDueAt: number): void {
 		this.db
 			.update(schema.repoState)
 			.set({ reconcileDueAt })
@@ -1213,7 +1292,11 @@ export class RepoDO extends DurableObject<Env> {
 	}
 
 	private async reconcileFromGitHub(state: RepoState): Promise<void> {
-		const backoffMs = shouldBackoffBackgroundSync(state.rateLimitRemaining, state.rateLimitResetAt);
+		const backoffMs = shouldBackoffBackgroundSync(
+			state.rateLimitRemaining,
+			state.rateLimitResetAt,
+			state.repoId,
+		);
 		if (backoffMs !== null) {
 			this.setReconcileDueAt(Date.now() + backoffMs);
 			return;
@@ -1221,24 +1304,50 @@ export class RepoDO extends DurableObject<Env> {
 
 		const token = await this.getCachedUpstreamToken();
 		if (!token) {
-			this.db
-				.update(schema.repoState)
-				.set({
-					backfillStatus: "awaiting_credentials",
-					reconcileDueAt: null,
-					updatedAt: Date.now(),
-				})
-				.where(eq(schema.repoState.id, 1))
-				.run();
+			// Credentials may be absent or just temporarily refused, so keep the reconciler alive
+			this.setBackfillStatus("awaiting_credentials");
+			this.setReconcileDueAt(Date.now() + RECONCILE_INTERVAL_MS);
 			return;
 		}
 
+		this.setBackfillStatus("syncing");
+		let failure: UpstreamGitHubResponse | null;
+		try {
+			failure = await this.reconcile(state, token);
+		} catch (err) {
+			// An alarm that keeps throwing is dropped after a few retries, which would end reconciliation
+			console.error(`Reconciling ${state.fullName} failed`, err);
+			this.setBackfillStatus("error");
+			this.setReconcileDueAt(Date.now() + RECONCILE_INTERVAL_MS);
+			return;
+		}
+		if (failure) {
+			this.setBackfillStatus("error");
+			this.setReconcileDueAt(
+				Date.now() + (failure.rateLimit.retryAfterMs ?? RECONCILE_INTERVAL_MS),
+			);
+			return;
+		}
+
+		const now = Date.now();
 		this.db
 			.update(schema.repoState)
-			.set({ backfillStatus: "syncing", updatedAt: Date.now() })
+			.set({ backfillStatus: "synced", lastReconciledAt: now, updatedAt: now })
 			.where(eq(schema.repoState.id, 1))
 			.run();
+		this.setReconcileDueAt(now + RECONCILE_INTERVAL_MS);
+	}
 
+	private setBackfillStatus(backfillStatus: string): void {
+		this.db
+			.update(schema.repoState)
+			.set({ backfillStatus, updatedAt: Date.now() })
+			.where(eq(schema.repoState.id, 1))
+			.run();
+	}
+
+	/** Pulls repo metadata and recently updated issues; returns the upstream response that failed, if any. */
+	private async reconcile(state: RepoState, token: string): Promise<UpstreamGitHubResponse | null> {
 		const repoRes = await callUpstreamGitHub({
 			origin: this.env.GITHUB_API_ORIGIN,
 			method: "GET",
@@ -1247,21 +1356,22 @@ export class RepoDO extends DurableObject<Env> {
 			etag: state.repoEtag,
 		});
 		await this.recordRateLimit(repoRes.rateLimit.remaining, repoRes.rateLimit.resetAt);
+		if (!repoRes.ok && !repoRes.notModified) {
+			return repoRes;
+		}
 
-		if (repoRes.ok && !repoRes.notModified) {
-			const repoJson = asRecord(JSON.parse(repoRes.body));
-			if (repoJson) {
-				this.db
-					.update(schema.repoState)
-					.set({
-						repoEtag: repoRes.etag,
-						defaultBranch: asString(repoJson.default_branch) ?? state.defaultBranch,
-						payloadJson: repoRes.body,
-						updatedAt: Date.now(),
-					})
-					.where(eq(schema.repoState.id, 1))
-					.run();
-			}
+		const repoJson = repoRes.notModified ? null : asRecord(JSON.parse(repoRes.body));
+		if (repoJson) {
+			this.db
+				.update(schema.repoState)
+				.set({
+					repoEtag: repoRes.etag,
+					defaultBranch: asString(repoJson.default_branch) ?? state.defaultBranch,
+					payloadJson: repoRes.body,
+					updatedAt: Date.now(),
+				})
+				.where(eq(schema.repoState.id, 1))
+				.run();
 		}
 
 		const issuesRes = await callUpstreamGitHub({
@@ -1271,29 +1381,17 @@ export class RepoDO extends DurableObject<Env> {
 			token,
 		});
 		await this.recordRateLimit(issuesRes.rateLimit.remaining, issuesRes.rateLimit.resetAt);
-
-		if (issuesRes.ok) {
-			const list = JSON.parse(issuesRes.body) as unknown[];
-			if (Array.isArray(list)) {
-				for (const item of list) {
-					const rec = asRecord(item);
-					if (rec) {
-						this.upsertIssueRow(rec);
-					}
-				}
-			}
+		if (!issuesRes.ok) {
+			return issuesRes;
 		}
 
-		const now = Date.now();
-		this.db
-			.update(schema.repoState)
-			.set({
-				backfillStatus: "synced",
-				lastReconciledAt: now,
-				reconcileDueAt: now + RECONCILE_INTERVAL_MS,
-				updatedAt: now,
-			})
-			.where(eq(schema.repoState.id, 1))
-			.run();
+		const list: unknown = JSON.parse(issuesRes.body);
+		for (const item of Array.isArray(list) ? list : []) {
+			const issue = asRecord(item);
+			if (issue) {
+				this.upsertIssueRow(issue);
+			}
+		}
+		return null;
 	}
 }

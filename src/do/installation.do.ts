@@ -1,19 +1,16 @@
 import { DurableObject } from "cloudflare:workers";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { drizzle, type DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import installationMigrations from "../../drizzle/installation/migrations.js";
 import * as schema from "../db/installation.schema.ts";
 import { buildApiKeyToken, sha256Hex, signGitHubAppJwt } from "../lib/crypto.ts";
-import { callUpstreamGitHub } from "../lib/github.ts";
 import {
-	type AnyRecord,
-	asNumber,
-	asRecord,
-	asRecords,
-	asString,
+	callUpstreamGitHub,
+	normalizeRepositoryPayload,
 	parseRepoIdentity,
-} from "../lib/payload.ts";
+} from "../lib/github.ts";
+import { type AnyRecord, asNumber, asRecord, asRecords, asString } from "../lib/json.ts";
 import type {
 	ApiKeyScope,
 	ApiKeySummary,
@@ -42,25 +39,26 @@ export class InstallationDO extends DurableObject<Env> {
 		payloadJson?: string | null;
 	}): Promise<void> {
 		const now = Date.now();
+		// Most webhooks name the installation by ID alone; they must not erase its account details
+		const known = {
+			...(params.accountId != null && { accountId: params.accountId }),
+			...(params.accountLogin && { accountLogin: params.accountLogin.toLowerCase() }),
+			...(params.accountType && { accountType: params.accountType }),
+			...(params.payloadJson && { payloadJson: params.payloadJson }),
+		};
 		this.db
 			.insert(schema.installationMeta)
 			.values({
 				id: 1,
 				installationId: params.installationId,
-				accountId: params.accountId ?? null,
-				accountLogin: params.accountLogin?.toLowerCase() ?? null,
-				accountType: params.accountType ?? null,
-				payloadJson: params.payloadJson ?? null,
+				...known,
 				updatedAt: now,
 			})
 			.onConflictDoUpdate({
 				target: schema.installationMeta.id,
 				set: {
 					installationId: params.installationId,
-					accountId: params.accountId ?? null,
-					accountLogin: params.accountLogin?.toLowerCase() ?? null,
-					accountType: params.accountType ?? null,
-					payloadJson: params.payloadJson ?? null,
+					...known,
 					updatedAt: now,
 				},
 			})
@@ -267,14 +265,27 @@ export class InstallationDO extends DurableObject<Env> {
 		const now = Date.now();
 		const isPrivate = repoPayload.private === true;
 		const archived = repoPayload.archived === true;
+		const payloadJson = JSON.stringify(normalizeRepositoryPayload(repoPayload));
 
 		const existing = this.db
 			.select()
 			.from(schema.repositories)
 			.where(eq(schema.repositories.repoId, parsed.repoId))
 			.get();
-		// Installation webhooks omit `default_branch`; do not forget one already known.
+
+		// `installation` events list repos without their default branch
 		const defaultBranch = asString(repoPayload.default_branch) ?? existing?.defaultBranch ?? null;
+
+		// A name belongs to one repo at a time: drop whichever one (deleted or renamed) had it before
+		this.db
+			.delete(schema.repositories)
+			.where(
+				and(
+					eq(schema.repositories.fullName, parsed.fullName),
+					ne(schema.repositories.repoId, parsed.repoId),
+				),
+			)
+			.run();
 
 		// Preserve old full_name as a rename alias so stale URLs keep routing to the immutable repoId
 		if (existing && existing.fullName !== parsed.fullName) {
@@ -303,7 +314,7 @@ export class InstallationDO extends DurableObject<Env> {
 				defaultBranch,
 				archived,
 				removedAt: null,
-				payloadJson: JSON.stringify(repoPayload),
+				payloadJson,
 				updatedAt: now,
 			})
 			.onConflictDoUpdate({
@@ -316,7 +327,7 @@ export class InstallationDO extends DurableObject<Env> {
 					defaultBranch,
 					archived,
 					removedAt: null,
-					payloadJson: JSON.stringify(repoPayload),
+					payloadJson,
 					updatedAt: now,
 				},
 			})
@@ -463,7 +474,7 @@ export class InstallationDO extends DurableObject<Env> {
 				accountId: asNumber(account?.id),
 				accountLogin: asString(account?.login),
 				accountType: asString(account?.type),
-				payloadJson: installationObj ? JSON.stringify(installationObj) : null,
+				payloadJson: account ? JSON.stringify(installationObj) : null,
 			});
 		}
 
@@ -554,14 +565,15 @@ export class InstallationDO extends DurableObject<Env> {
 						.run();
 				}
 			}
-		} else if (event === "organization" || event === "member") {
+		} else if (event === "organization") {
+			// Not `member`: that event is about a repository's collaborators, not who is in the org
 			const org = asRecord(payload.organization);
 			const membership = asRecord(payload.membership);
-			const user = asRecord(membership?.user) ?? asRecord(payload.member);
+			const user = asRecord(membership?.user);
 			const userId = asNumber(user?.id);
 			const orgLogin = asString(org?.login)?.toLowerCase();
 			if (user && userId !== null && orgLogin) {
-				if (action === "member_removed" || action === "removed") {
+				if (action === "member_removed") {
 					this.db.delete(schema.orgMembers).where(eq(schema.orgMembers.userId, userId)).run();
 				} else {
 					this.db

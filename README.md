@@ -48,28 +48,47 @@ Schema and pipeline SQL are versioned in [`basin/webhooks.schema.json`](basin/we
 
 ```bash
 # 1. Create the R2 buckets and enable Basin Catalog on the Iceberg bucket
-cf r2 buckets create subhub-webhooks-iceberg
-cf r2 buckets create subhub-webhooks-overflow
-npx wrangler basin catalog enable subhub-webhooks-iceberg
+cf r2 buckets create --name subhub-webhooks-iceberg
+cf r2 buckets create --name subhub-webhooks-overflow
+cf basin-catalog enable subhub-webhooks-iceberg
 
-# 2. Provision the structured stream, Iceberg sink, and pipeline
-npx wrangler basin pipelines streams create subhub_webhooks_stream_v1 \
-  --schema-file basin/webhooks.schema.json
+# 2. Provision the structured stream (Worker binding only, no public HTTP ingest), Iceberg sink, and pipeline
+cf pipelines streams create --name subhub_webhooks_stream_v1 --format-type json \
+  --http-enabled=false --worker-binding-enabled \
+  --schema-fields "$(jq -c .fields basin/webhooks.schema.json)"
 
-npx wrangler basin pipelines sinks create subhub_webhooks_iceberg_v1 \
-  --type basin-catalog \
-  --bucket subhub-webhooks-iceberg \
-  --namespace subhub \
-  --table github_webhooks_v1 \
-  --catalog-token "$BASIN_CATALOG_TOKEN" \
-  --compression zstd \
-  --roll-interval 300
+cf pipelines sinks create --name subhub_webhooks_iceberg_v1 --type r2_data_catalog \
+  --format-type parquet --format-compression zstd \
+  --sink-config-account-id "$CLOUDFLARE_ACCOUNT_ID" \
+  --sink-config-bucket subhub-webhooks-iceberg \
+  --sink-config-namespace subhub \
+  --sink-config-table-name github_webhooks_v1 \
+  --sink-config-rolling-policy-interval-seconds 300 \
+  --sink-config-token "$BASIN_SINK_TOKEN"
 
-npx wrangler basin pipelines create subhub_webhooks_pipeline_v1 \
-  --sql "$(cat basin/pipeline.sql)"
+cf pipelines create --name subhub_webhooks_pipeline_v1 --sql="$(cat basin/pipeline.sql)"
 
-# 3. Copy the created stream ID into `cloudflare.config.ts` (`WEBHOOK_STREAM.streamId`)
-npx wrangler basin pipelines streams list
+# 3. Copy the stream ID into `cloudflare.config.ts` (`WEBHOOK_STREAM.streamId`)
+cf pipelines streams list
+```
+
+Both Basin tokens are account API tokens (`cf accounts tokens create`) whose R2 storage access covers only `subhub-webhooks-iceberg`:
+
+| Token                   | Used by                         | Account permissions   | Bucket permissions                                            |
+| :---------------------- | :------------------------------ | :-------------------- | :------------------------------------------------------------ |
+| `subhub-basin-sink`     | Basin sink (`BASIN_SINK_TOKEN`) | R2 Data Catalog Write | R2 Data Catalog Write, R2 Storage Write, R2 Bucket Item Write |
+| `subhub-basin-sql-read` | Worker (`BASIN_SQL_TOKEN`)      | none                  | R2 SQL Read, R2 Data Catalog Read, R2 Bucket Item Read        |
+
+Sink creation fails with error 1012 if the sink token has catalog access only on the bucket.
+
+## GitHub App and Deployment
+
+[`github/app-manifest.json`](github/app-manifest.json) defines the GitHub App: webhook URL, read-only permissions, and subscribed events. Register it with GitHub's [App manifest flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest), which returns the App ID, private key, and webhook secret. GitHub sends its first `ping` before that secret can be deployed, so it fails with 401; redeliver it after deploying. Proxied writes (`POST`/`PATCH`/`PUT`/`DELETE`) need the matching permissions raised to `write`.
+
+`cf deploy` requires every secret in `cloudflare.config.ts` on the first deploy. Pass them as JSON; later deploys keep secrets that the file leaves out:
+
+```bash
+cf deploy --secrets-file secrets.json
 ```
 
 ## Development

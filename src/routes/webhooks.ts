@@ -1,14 +1,8 @@
 import { exports } from "cloudflare:workers";
 import { installationDoName, repoCiDoName, repoDoName } from "../lib/auth.ts";
 import { verifyGitHubWebhookSignature } from "../lib/crypto.ts";
-import {
-	type AnyRecord,
-	asNumber,
-	asRecord,
-	asRecords,
-	asString,
-	parseRepoIdentity,
-} from "../lib/payload.ts";
+import { parseRepoIdentity } from "../lib/github.ts";
+import { type AnyRecord, asNumber, asRecord, asRecords, asString } from "../lib/json.ts";
 import { archiveWebhookToBasin, extractWebhookHeaders } from "../lib/webhook-archive.ts";
 import type { WebhookAck } from "../types.ts";
 

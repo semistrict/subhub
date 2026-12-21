@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { repoDoName } from "../src/lib/auth.ts";
 import { archiveWebhookToBasin, buildBasinWebhookQuerySql } from "../src/lib/webhook-archive.ts";
 import type { BasinWebhookQueryResult, WebhookStreamRecord } from "../src/types.ts";
-import { ADMIN_SECRET, mintKey, sendWebhook } from "./support/subhub.ts";
+import { ADMIN_SECRET, mintKey, sendWebhook } from "./helpers.ts";
 
 describe("Subhub SQLite DO + Drizzle + Workers RPC", () => {
 	afterEach(() => {

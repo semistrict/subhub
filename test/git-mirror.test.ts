@@ -15,7 +15,7 @@ import { basicAuthorization, PackTooLargeError, pushPack } from "../src/lib/git-
 import type { GitMirrorSnapshot } from "../src/types.ts";
 import { FakeGitHub } from "./support/fake-github.ts";
 import { annotatedTag, blob, commit, type GitObject, pack, tree } from "./support/git-objects.ts";
-import { ADMIN_SECRET, mintKey, sendWebhook } from "./support/subhub.ts";
+import { ADMIN_SECRET, mintKey, sendWebhook } from "./helpers.ts";
 
 let nextId = 60_000;
 
