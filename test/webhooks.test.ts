@@ -47,7 +47,8 @@ describe("collaboration webhooks", () => {
 	it("pull_request_review: serves review states in the REST API's upper case", async () => {
 		const review = { id: 81, state: "approved", user: { login: "carol" }, submitted_at: T0 };
 		await repo.webhook("pull_request_review", { action: "submitted", pull_request, review });
-		expect(await repo.read("/pulls/15")).toMatchObject({ title: "PR" });
+		// These events carry the reduced pull request of listings, so only a listing can serve it.
+		expect(await repo.read("/pulls")).toMatchObject([{ number: 15, title: "PR" }]);
 		expect(await repo.read("/pulls/15/reviews")).toEqual([{ ...review, state: "APPROVED" }]);
 
 		await repo.webhook("pull_request_review", {

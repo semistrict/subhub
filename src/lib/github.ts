@@ -1,11 +1,5 @@
 import { type AnyRecord, asNumber, asRecord, asString } from "./json.ts";
-
-export interface GitHubRateLimitInfo {
-	limit: number | null;
-	remaining: number | null;
-	resetAt: number | null;
-	retryAfterMs: number | null;
-}
+import { type GitHubRateLimitInfo, parseRateLimit } from "./rate-limit.ts";
 
 export interface UpstreamGitHubResponse {
 	status: number;
@@ -67,51 +61,6 @@ export function normalizeRepositoryPayload(repo: AnyRecord): AnyRecord {
 	return normalized;
 }
 
-export function parseRateLimitHeaders(headers: Headers): GitHubRateLimitInfo {
-	const parseNum = (name: string): number | null => {
-		const val = headers.get(name);
-		if (!val) {
-			return null;
-		}
-		const n = Number(val);
-		return Number.isFinite(n) ? n : null;
-	};
-
-	const resetSec = parseNum("x-ratelimit-reset");
-	const retryAfterSec = parseNum("retry-after");
-
-	return {
-		limit: parseNum("x-ratelimit-limit"),
-		remaining: parseNum("x-ratelimit-remaining"),
-		resetAt: resetSec !== null ? resetSec * 1000 : null,
-		retryAfterMs: retryAfterSec !== null ? retryAfterSec * 1000 : null,
-	};
-}
-
-/**
- * How long background sync should wait to leave the installation's rate limit to interactive
- * traffic, or `null` to go ahead. `jitterSeed` (a repo ID) spreads out repos sharing one reset time.
- */
-export function shouldBackoffBackgroundSync(
-	remaining: number | null,
-	resetAt: number | null,
-	jitterSeed: number,
-	safetyWatermark = 500,
-): number | null {
-	if (remaining === null || remaining >= safetyWatermark) {
-		return null;
-	}
-	if (resetAt === null) {
-		return 60_000;
-	}
-	const untilReset = resetAt - Date.now();
-	if (untilReset <= 0) {
-		// The window has reset since `remaining` was recorded, so that number no longer applies
-		return null;
-	}
-	return untilReset + 5_000 + (jitterSeed % 26) * 1_000;
-}
-
 export async function callUpstreamGitHub(opts: {
 	origin: string;
 	method: string;
@@ -143,7 +92,6 @@ export async function callUpstreamGitHub(opts: {
 		body: opts.method === "GET" || opts.method === "HEAD" ? undefined : (opts.body ?? undefined),
 	});
 
-	const rateLimit = parseRateLimitHeaders(response.headers);
 	const pickedHeaders: Record<string, string> = {};
 	for (const name of FORWARDED_RESPONSE_HEADERS) {
 		const value = response.headers.get(name);
@@ -162,6 +110,6 @@ export async function callUpstreamGitHub(opts: {
 		contentType: response.headers.get("content-type") ?? "application/json; charset=utf-8",
 		headers: pickedHeaders,
 		body,
-		rateLimit,
+		rateLimit: parseRateLimit(response.status, response.headers, body),
 	};
 }

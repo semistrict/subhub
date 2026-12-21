@@ -63,7 +63,7 @@ async function proxyWithEtagCache(params: {
 		accept: params.request.headers.get("accept"),
 	});
 
-	await params.repoStub.recordRateLimit(upstream.rateLimit.remaining, upstream.rateLimit.resetAt);
+	await params.repoStub.observeRateLimit(upstream.rateLimit);
 
 	if (upstream.notModified && cached) {
 		await params.repoStub.touchHttpCache(params.cacheKey);
@@ -137,7 +137,7 @@ export async function handleGitHubApiRequest(
 				body: rawBody || null,
 				contentType: request.headers.get("content-type"),
 			});
-			await repoStub.recordRateLimit(upstream.rateLimit.remaining, upstream.rateLimit.resetAt);
+			await repoStub.observeRateLimit(upstream.rateLimit);
 
 			if (upstream.ok) {
 				await repoStub.applyWriteThrough(method, subPath, upstream.body);
@@ -230,11 +230,14 @@ export async function handleGitHubApiRequest(
 			// GET /repos/:owner/:repo/pulls/:number
 			const prMatch = /^\/pulls\/(\d+)$/.exec(subPath);
 			if (prMatch) {
-				const prJson = await repoStub.getPullRequestJson(Number(prMatch[1]));
-				if (prJson) {
-					return githubRawJsonResponse(prJson, { cacheStatus: "HIT" });
+				const pr = await repoStub.getPullRequest(Number(prMatch[1]));
+				if (!pr) {
+					return githubErrorResponse(404, "Not Found");
 				}
-				return githubErrorResponse(404, "Not Found");
+				if (pr.isComplete) {
+					return githubRawJsonResponse(pr.payloadJson, { cacheStatus: "HIT" });
+				}
+				// Only the list representation is replicated: fall through to the ETag proxy.
 			}
 
 			// GET /repos/:owner/:repo/pulls/:number/reviews

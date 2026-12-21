@@ -1,5 +1,6 @@
+import { reset } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
-import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterAll, afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { repoDoName } from "../src/lib/auth.ts";
 import { archiveWebhookToBasin, buildBasinWebhookQuerySql } from "../src/lib/webhook-archive.ts";
 import type { BasinWebhookQueryResult, WebhookStreamRecord } from "../src/types.ts";
@@ -9,6 +10,9 @@ describe("Subhub SQLite DO + Drizzle + Workers RPC", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
 	});
+	// Installing repos schedules background sync alarms, which must not outlive this file.
+	afterAll(reset);
+
 	it("serves health check and protects admin routes", async () => {
 		const health = await exports.default.fetch("https://subhub.test/_subhub/health");
 		expect(health.status).toBe(200);

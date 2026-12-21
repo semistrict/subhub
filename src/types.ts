@@ -1,4 +1,5 @@
 import type { GitMirrorStatus } from "./db/repo.schema.ts";
+import type { RepoIdentity } from "./lib/github.ts";
 
 export type ApiKeyScope = "read" | "write" | "admin";
 
@@ -115,15 +116,66 @@ export interface GitMirrorSnapshot {
 	lastError: string | null;
 }
 
-export interface RepoStatusSnapshot {
+export type SyncStatus =
+	| "idle"
+	| "scheduled"
+	| "syncing"
+	| "rate_limited"
+	| "retrying"
+	| "awaiting_credentials"
+	| "failed"
+	| "synced"
+	| "stopped";
+
+export interface SyncPhaseProgress {
+	name: string;
+	status: "pending" | "running" | "done" | "skipped";
+	/** Pages replicated so far, including those GitHub confirmed with a 304. */
+	pages: number;
+	notModifiedPages: number;
+	/** From `Link: rel="last"`; `null` where GitHub does not say. */
+	totalPages: number | null;
+	items: number;
+	/** Listings GitHub would not serve, for the reason in `error`. */
+	skippedListings: number;
+	error: string | null;
+}
+
+export interface SyncProgress {
+	/** `backfill` until the first complete pass, `reconcile` afterwards. */
+	mode: "backfill" | "reconcile";
+	startedAt: number;
+	completedAt: number | null;
+	currentPhase: string | null;
+	phasesCompleted: number;
+	phasesTotal: number;
+	phases: SyncPhaseProgress[];
+	consecutiveFailures: number;
+	lastError: string | null;
+}
+
+/** Background sync state reported by both `RepoDO` and `RepoCiDO`. */
+export interface SyncSnapshot {
+	backfillStatus: SyncStatus;
+	backfill: SyncProgress | null;
+	lastReconciledAt: number | null;
+	nextAlarmAt: number | null;
+	rateLimitRemaining: number | null;
+	rateLimitResetAt: number | null;
+	rateLimitPausedUntil: number | null;
+}
+
+/** A repository as the installation that grants access to it knows it. */
+export interface InstalledRepo extends RepoIdentity {
+	installationId: number;
+	defaultBranch?: string | null;
+}
+
+export interface RepoStatusSnapshot extends SyncSnapshot {
 	installationId: number;
 	repoId: number;
 	fullName: string;
-	backfillStatus: string;
 	lastWebhookAt: number | null;
-	lastReconciledAt: number | null;
-	rateLimitRemaining: number | null;
-	rateLimitResetAt: number | null;
 	/** Null until a mirror is requested. */
 	gitMirror: GitMirrorSnapshot | null;
 	counts: {
@@ -131,6 +183,7 @@ export interface RepoStatusSnapshot {
 		pullRequests: number;
 		issueComments: number;
 		prReviews: number;
+		prReviewComments: number;
 		labels: number;
 		releases: number;
 		refs: number;
@@ -138,7 +191,7 @@ export interface RepoStatusSnapshot {
 	};
 }
 
-export interface RepoCiStatusSnapshot {
+export interface RepoCiStatusSnapshot extends SyncSnapshot {
 	installationId: number;
 	repoId: number;
 	fullName: string;

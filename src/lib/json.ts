@@ -17,3 +17,9 @@ export function asString(value: unknown): string | null {
 export function asNumber(value: unknown): number | null {
 	return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
+
+/** GitHub payloads name their parent only by URL: `.../issues/12`, `.../pulls/15`. */
+export function trailingNumber(url: unknown): number | null {
+	const match = /\/(\d+)$/.exec(asString(url) ?? "");
+	return match ? Number(match[1]) : null;
+}

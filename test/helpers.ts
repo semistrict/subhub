@@ -70,8 +70,8 @@ export class TestRepo {
 				id: installationId,
 				account: { id: 77, login: "Acme", type: "Organization" },
 			},
-			repositories: [repo.payload],
 		});
+		// Registered by its own event: listing it above would start a background sync mid-test.
 		await repo.webhook("repository", { action: "edited", repository: repo.payload });
 		return repo;
 	}

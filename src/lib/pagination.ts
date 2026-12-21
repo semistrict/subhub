@@ -54,6 +54,15 @@ export function buildLinkHeader(
 	return links.length > 0 ? links.join(", ") : null;
 }
 
+/** Maps each `rel` of a `Link` header to its URL. */
+export function parseLinkHeader(header: string | null): Record<string, string | undefined> {
+	const links: Record<string, string | undefined> = {};
+	for (const match of (header ?? "").matchAll(/<([^>]+)>\s*;[^,<]*\brel="([^"]+)"/g)) {
+		links[match[2]!] = match[1]!;
+	}
+	return links;
+}
+
 /** Builds a `Link` header when only the existence of a next page is known, not the total. */
 export function buildOpenEndedLinkHeader(
 	url: URL,

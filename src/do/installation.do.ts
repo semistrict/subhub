@@ -1,9 +1,10 @@
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, exports } from "cloudflare:workers";
 import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { drizzle, type DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import installationMigrations from "../../drizzle/installation/migrations.js";
 import * as schema from "../db/installation.schema.ts";
+import { repoCiDoName, repoDoName } from "../lib/auth.ts";
 import { buildApiKeyToken, sha256Hex, signGitHubAppJwt } from "../lib/crypto.ts";
 import {
 	callUpstreamGitHub,
@@ -11,6 +12,7 @@ import {
 	parseRepoIdentity,
 } from "../lib/github.ts";
 import { type AnyRecord, asNumber, asRecord, asRecords, asString } from "../lib/json.ts";
+import { backgroundPauseUntil } from "../lib/rate-limit.ts";
 import type {
 	ApiKeyScope,
 	ApiKeySummary,
@@ -20,8 +22,16 @@ import type {
 	WebhookAck,
 } from "../types.ts";
 
+/** Each repo costs two RPCs, so one alarm stays far below the subrequest limit. */
+const SYNC_DISPATCH_BATCH = 25;
+/** Spreads the first requests of repos that share this installation's quota. */
+const SYNC_START_SPACING_MS = 500;
+const SYNC_DISPATCH_RETRY_MS = 30_000;
+
 export class InstallationDO extends DurableObject<Env> {
 	private readonly db: DrizzleSqliteDODatabase<typeof schema>;
+	private tokenRequest: Promise<{ token: string; expiresAt: number } | null> | null = null;
+	private tokenPausedUntil = 0;
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
@@ -482,7 +492,12 @@ export class InstallationDO extends DurableObject<Env> {
 			if (action === "suspend") {
 				this.db
 					.update(schema.installationMeta)
-					.set({ suspendedAt: new Date(now).toISOString(), updatedAt: now })
+					.set({
+						suspendedAt: new Date(now).toISOString(),
+						appToken: null,
+						appTokenExpiresAt: null,
+						updatedAt: now,
+					})
 					.where(eq(schema.installationMeta.id, 1))
 					.run();
 			} else if (action === "unsuspend") {
@@ -494,6 +509,7 @@ export class InstallationDO extends DurableObject<Env> {
 			}
 
 			if (action === "deleted") {
+				this.requestSync("stop", this.activeRepoIds());
 				this.db
 					.update(schema.repositories)
 					.set({ removedAt: now, updatedAt: now })
@@ -503,19 +519,23 @@ export class InstallationDO extends DurableObject<Env> {
 				for (const repo of asRecords(payload.repositories)) {
 					this.upsertRepositoryRecord(repo);
 				}
+				if (action === "suspend") {
+					this.requestSync("stop", this.activeRepoIds());
+				} else {
+					this.requestSync("start", this.activeRepoIds());
+				}
 			}
 		} else if (event === "installation_repositories") {
 			for (const repo of asRecords(payload.repositories_added)) {
-				this.upsertRepositoryRecord(repo);
+				const added = this.upsertRepositoryRecord(repo);
+				if (added) {
+					this.requestSync("start", [added.repoId]);
+				}
 			}
 			for (const repo of asRecords(payload.repositories_removed)) {
 				const repoId = asNumber(repo.id);
 				if (repoId !== null) {
-					this.db
-						.update(schema.repositories)
-						.set({ removedAt: now, updatedAt: now })
-						.where(eq(schema.repositories.repoId, repoId))
-						.run();
+					this.removeRepository(repoId, now);
 				}
 			}
 		} else if (event === "repository") {
@@ -524,11 +544,7 @@ export class InstallationDO extends DurableObject<Env> {
 				if (action === "deleted") {
 					const repoId = asNumber(repoObj.id);
 					if (repoId !== null) {
-						this.db
-							.update(schema.repositories)
-							.set({ removedAt: now, updatedAt: now })
-							.where(eq(schema.repositories.repoId, repoId))
-							.run();
+						this.removeRepository(repoId, now);
 					}
 				} else {
 					this.upsertRepositoryRecord(repoObj);
@@ -600,7 +616,90 @@ export class InstallationDO extends DurableObject<Env> {
 			}
 		}
 
+		await this.scheduleSyncDispatch();
 		return { accepted: true, duplicate: false, event, action };
+	}
+
+	private removeRepository(repoId: number, now: number): void {
+		this.requestSync("stop", [repoId]);
+		this.db
+			.update(schema.repositories)
+			.set({ removedAt: now, updatedAt: now })
+			.where(eq(schema.repositories.repoId, repoId))
+			.run();
+	}
+
+	private activeRepoIds(): number[] {
+		return this.db
+			.select({ repoId: schema.repositories.repoId })
+			.from(schema.repositories)
+			.where(isNull(schema.repositories.removedAt))
+			.all()
+			.map((row) => row.repoId);
+	}
+
+	/**
+	 * Queues a sync change per repo. The outbox is written with the webhook itself, so neither a
+	 * crash nor a huge installation loses a repo.
+	 */
+	private requestSync(change: "start" | "stop", repoIds: number[]): void {
+		for (const repoId of repoIds) {
+			this.db
+				.insert(schema.syncOutbox)
+				.values({ repoId, change })
+				.onConflictDoUpdate({ target: schema.syncOutbox.repoId, set: { change } })
+				.run();
+		}
+	}
+
+	private async scheduleSyncDispatch(delayMs = 0): Promise<void> {
+		if (this.db.select().from(schema.syncOutbox).limit(1).get()) {
+			await this.ctx.storage.setAlarm(Date.now() + delayMs);
+		}
+	}
+
+	private async deliverSyncChange(
+		installationId: number,
+		{ repoId, change }: typeof schema.syncOutbox.$inferSelect,
+		delayMs: number,
+	): Promise<void> {
+		const repo = exports.RepoDO.getByName(repoDoName(installationId, repoId));
+		const ci = exports.RepoCiDO.getByName(repoCiDoName(installationId, repoId));
+		const known = this.db
+			.select()
+			.from(schema.repositories)
+			.where(eq(schema.repositories.repoId, repoId))
+			.get();
+		if (change === "stop") {
+			await Promise.all([repo.stopSync(), ci.stopSync()]);
+		} else if (known) {
+			const { owner, name, fullName, defaultBranch } = known;
+			const identity = { installationId, repoId, owner, name, fullName, defaultBranch };
+			await Promise.all([repo.startSync(identity, delayMs), ci.startSync(identity, delayMs)]);
+		}
+		// A webhook may have queued the opposite change meanwhile; leave that one pending.
+		this.db
+			.delete(schema.syncOutbox)
+			.where(and(eq(schema.syncOutbox.repoId, repoId), eq(schema.syncOutbox.change, change)))
+			.run();
+	}
+
+	/** Delivers queued sync changes to the repos' own objects, which then pace themselves. */
+	async alarm(): Promise<void> {
+		const installationId = this.db.select().from(schema.installationMeta).get()?.installationId;
+		if (installationId === undefined) {
+			return;
+		}
+		const batch = this.db.select().from(schema.syncOutbox).limit(SYNC_DISPATCH_BATCH).all();
+		const deliveries = await Promise.allSettled(
+			batch.map((entry, position) =>
+				this.deliverSyncChange(installationId, entry, (position + 1) * SYNC_START_SPACING_MS),
+			),
+		);
+		const failed = deliveries.some(({ status }) => status === "rejected");
+		await this.scheduleSyncDispatch(
+			failed ? SYNC_DISPATCH_RETRY_MS : batch.length * SYNC_START_SPACING_MS,
+		);
 	}
 
 	async getInstallationAccessToken(
@@ -617,10 +716,24 @@ export class InstallationDO extends DurableObject<Env> {
 			return { token: meta.appToken, expiresAt: meta.appTokenExpiresAt };
 		}
 
-		if (!this.env.GITHUB_APP_ID || !this.env.GITHUB_APP_PRIVATE_KEY) {
+		if (
+			!this.env.GITHUB_APP_ID ||
+			!this.env.GITHUB_APP_PRIVATE_KEY ||
+			now < this.tokenPausedUntil
+		) {
 			return null;
 		}
+		// Many repos start at once and would otherwise each mint a token.
+		this.tokenRequest ??= this.requestInstallationToken(installationId).finally(() => {
+			this.tokenRequest = null;
+		});
+		return this.tokenRequest;
+	}
 
+	private async requestInstallationToken(
+		installationId: number,
+	): Promise<{ token: string; expiresAt: number } | null> {
+		const now = Date.now();
 		const jwt = await signGitHubAppJwt(this.env.GITHUB_APP_ID, this.env.GITHUB_APP_PRIVATE_KEY);
 		const upstream = await callUpstreamGitHub({
 			origin: this.env.GITHUB_API_ORIGIN,
@@ -629,6 +742,10 @@ export class InstallationDO extends DurableObject<Env> {
 			token: jwt,
 		});
 
+		if (upstream.rateLimit.limited) {
+			const jitterKey = this.ctx.id.toString();
+			this.tokenPausedUntil = backgroundPauseUntil(upstream.rateLimit, { jitterKey, now }) ?? 0;
+		}
 		if (!upstream.ok) {
 			return null;
 		}

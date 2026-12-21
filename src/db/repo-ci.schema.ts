@@ -1,4 +1,7 @@
+import type { SyncStatus } from "../types.ts";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+
+export { syncPages } from "./sync.schema.ts";
 
 export const ciState = sqliteTable("ci_state", {
 	id: integer("id").primaryKey(),
@@ -9,6 +12,10 @@ export const ciState = sqliteTable("ci_state", {
 	cachedTokenExpiresAt: integer("cached_token_expires_at"),
 	rateLimitRemaining: integer("rate_limit_remaining"),
 	rateLimitResetAt: integer("rate_limit_reset_at"),
+	rateLimitPausedUntil: integer("rate_limit_paused_until"),
+	backfillStatus: text("backfill_status").$type<SyncStatus>().notNull().default("idle"),
+	backfillCursorJson: text("backfill_cursor_json"),
+	lastReconciledAt: integer("last_reconciled_at"),
 	lastWebhookAt: integer("last_webhook_at"),
 	lastPrunedAt: integer("last_pruned_at"),
 	updatedAt: integer("updated_at").notNull(),

@@ -90,3 +90,9 @@ export const installationWebhookDeliveries = sqliteTable("webhook_deliveries", {
 	event: text("event").notNull(),
 	receivedAt: integer("received_at").notNull(),
 });
+
+/** Background sync changes still to be delivered to the repos' own Durable Objects. */
+export const syncOutbox = sqliteTable("sync_outbox", {
+	repoId: integer("repo_id").primaryKey(),
+	change: text("change").$type<"start" | "stop">().notNull(),
+});

@@ -1,0 +1,1 @@
+ALTER TABLE `repo_state` DROP COLUMN `repo_etag`;

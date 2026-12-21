@@ -15,6 +15,20 @@
 			"when": 1797888342485,
 			"tag": "0001_git_mirror",
 			"breakpoints": true
+		},
+		{
+			"idx": 2,
+			"version": "6",
+			"when": 1797888429530,
+			"tag": "0002_resumable_backfill",
+			"breakpoints": true
+		},
+		{
+			"idx": 3,
+			"version": "6",
+			"when": 1797888430206,
+			"tag": "0003_drop_repo_etag",
+			"breakpoints": true
 		}
 	]
 }

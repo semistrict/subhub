@@ -213,7 +213,12 @@ export async function handleAdminRequest(request: Request, env: Env, url: URL): 
 			return Response.json({ error: "Repository not found in installation" }, { status: 404 });
 		}
 		const repoStub = exports.RepoDO.getByName(repoDoName(installationId, repo.repoId));
-		const scheduled = await repoStub.scheduleSync(500);
+		const ciStub = exports.RepoCiDO.getByName(repoCiDoName(installationId, repo.repoId));
+		const identity = { installationId, ...repo };
+		const [scheduled] = await Promise.all([
+			repoStub.startSync(identity, 500),
+			ciStub.startSync(identity, 500),
+		]);
 		return Response.json({ ok: true, installationId, repoId: repo.repoId, ...scheduled });
 	}
 

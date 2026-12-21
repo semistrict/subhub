@@ -1,4 +1,4 @@
-import { type AnyRecord, asRecord, asString } from "./json.ts";
+import { type AnyRecord, asRecord, asString, trailingNumber } from "./json.ts";
 
 /** Local SQLite change implied by a mutation that upstream GitHub accepted. */
 export type WriteThroughEffect =
@@ -28,12 +28,6 @@ interface RouteContext {
 }
 
 type Route = [pattern: RegExp, resolve: (ctx: RouteContext) => WriteThroughEffect | null];
-
-/** Comment payloads name their parent only by URL: `.../issues/12`, `.../pulls/15`. */
-function trailingNumber(url: unknown): number | null {
-	const match = /\/(\d+)$/.exec(asString(url) ?? "");
-	return match ? Number(match[1]) : null;
-}
 
 function issueEffect(body: unknown): WriteThroughEffect | null {
 	const issue = asRecord(body);

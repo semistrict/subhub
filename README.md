@@ -8,8 +8,20 @@ Webhook-subscribed GitHub read-replica cache and drop-in REST API proxy built on
 - **Workers RPC only** — no `fetch()` handlers on any Durable Object; internal Worker ↔ DO and DO ↔ DO calls use typed Workers RPC. The Worker entrypoint also extends `WorkerEntrypoint` for direct Service Binding RPC from other Workers.
 - **Zero-upstream-latency reads** — hot reads verify scoped API keys (`sh_live_<installationId>_<secret>`) and `owner/repo → repoId` via a 30s edge cache and route straight to the target DO.
 - **Write-through consistency** — mutations (`POST`/`PATCH`/`PUT`/`DELETE`) proxy upstream and eagerly upsert returned GitHub payloads into SQLite before responding.
-- **Decentralized rate-limit pacing** — background DO alarms inspect GitHub's `X-RateLimit-Remaining` and `X-RateLimit-Reset` headers and back off automatically to preserve headroom for interactive traffic.
+- **Decentralized rate-limit pacing** — every upstream response, interactive or background, updates the calling object's view of `X-RateLimit-Remaining`, `X-RateLimit-Reset`, `Retry-After` and `403`/`429` refusals. Background sync pauses below a reserve of 500 requests, with per-object deterministic jitter, so interactive traffic keeps its headroom.
 - **Batched Iceberg webhook archive** — verified webhooks stream into **Basin Pipelines** (`WEBHOOK_STREAM`), which batches and writes zstd Parquet files to an Apache Iceberg table in R2 via **Basin Catalog** (queryable with **Basin SQL** and replayable into DOs). Rare `>4.5 MB` GitHub payloads spill automatically to `WEBHOOK_OVERFLOW` (R2) with a pointer row in Iceberg.
+
+### Background Sync
+
+`RepoDO` and `RepoCiDO` each run the engine in [`src/sync/engine.ts`](src/sync/engine.ts) from their alarm. A pass walks an ordered list of phases ([`repo-phases.ts`](src/sync/repo-phases.ts), [`repo-ci-phases.ts`](src/sync/repo-ci-phases.ts)):
+
+- **Resumable** — each page's rows and the cursor (`backfill_cursor_json`) commit in one transaction. An alarm makes at most 10 requests, then schedules the next.
+- **Cheap to repeat** — a pass runs every 15 minutes. Pages are revalidated with `If-None-Match`, and issues, PRs and comments resume from the newest `updated_at` already seen, so an unchanged repo costs no quota.
+- **Self-healing** — labels, releases, branches and tags missing from a complete listing are deleted. Deleted issues, PRs and comments are only removed by webhook.
+- **Recent history only** for comments (90 days), reviews (the 100 most recently updated PRs), workflow runs (30 days, and at most the 1,000 GitHub returns) and check suites (`HEAD` plus 30 recent commits).
+- **Tolerant** — resources the App may not read are reported as `skipped`; outages retry with exponential backoff.
+
+`InstallationDO` queues starts and stops when the App is installed, suspended or uninstalled, or repos are added or removed, and delivers them in batches from its own alarm.
 
 ### Component Decomposition
 
@@ -118,8 +130,8 @@ pnpm run build         # build with `cf build`
 - `GET /installation/repositories`, `/orgs/:org/repos`, `/orgs/:org/teams`, `/orgs/:org/members`
 - `GET /_subhub/health`
 - `POST/GET/DELETE /_subhub/installations/:id/keys` — Mint, list, and revoke scoped `sh_live_...` API keys
-- `POST /_subhub/installations/:id/repos/:owner/:repo/sync` — Trigger immediate DO alarm backfill/reconciliation
+- `POST /_subhub/installations/:id/repos/:owner/:repo/sync` — Start or hasten `RepoDO` + `RepoCiDO` backfill/reconciliation
 - `POST /_subhub/installations/:id/repos/:owner/:repo/mirror-git` — Sync the Artifacts Git mirror now, resetting any backoff
-- `GET /_subhub/installations/:id/repos/:owner/:repo/status` — Inspect `RepoDO` + `RepoCiDO` SQLite counts, sync state, and Git mirror state
+- `GET /_subhub/installations/:id/repos/:owner/:repo/status` — Inspect `RepoDO` + `RepoCiDO` SQLite counts, sync status, per-phase progress, rate-limit pause, next alarm, and Git mirror state
 - `GET /_subhub/webhooks` — Query archived Iceberg webhooks via Basin SQL (`installationId`, `repoId`, `repo`, `event`, `deliveryId`, `sinceMs`, `untilMs`, `includeBody`, `limit`)
 - `POST /_subhub/webhooks/replay` — Replay archived webhooks chronologically from Basin SQL (or inline `records` fixtures) through DO RPC ingestion (`force?: boolean`)

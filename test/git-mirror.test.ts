@@ -431,7 +431,7 @@ describe("mirrored repository", () => {
 			runAlarm: async () => {
 				// Make pending work due now rather than waiting out its delay.
 				await runInDurableObject(stub, (_instance, state) => {
-					state.storage.sql.exec("UPDATE git_mirror SET due_at = 0 WHERE due_at IS NOT NULL");
+					state.storage.sql.exec("UPDATE git_mirror SET due_at = 1 WHERE due_at IS NOT NULL");
 				});
 				const mirrorStatus = async () => (await stub.getStatus())?.gitMirror ?? null;
 				if (!(await runDurableObjectAlarm(stub))) {

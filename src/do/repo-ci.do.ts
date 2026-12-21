@@ -1,12 +1,16 @@
 import { DurableObject } from "cloudflare:workers";
-import { and, desc, eq, lt, lte, sql } from "drizzle-orm";
+import { and, desc, eq, lt, sql } from "drizzle-orm";
 import type { SQLiteTable } from "drizzle-orm/sqlite-core";
 import { drizzle, type DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import repoCiMigrations from "../../drizzle/repo-ci/migrations.js";
+import { RepoCiRows } from "../db/repo-ci.rows.ts";
 import * as schema from "../db/repo-ci.schema.ts";
 import { type AnyRecord, asNumber, asRecord, asString } from "../lib/json.ts";
-import type { RepoCiStatusSnapshot, WebhookAck } from "../types.ts";
+import { SyncEngine } from "../sync/engine.ts";
+import { repoCiPhases } from "../sync/repo-ci-phases.ts";
+import { RepoUpstream, type SyncStateStore } from "../sync/repo-upstream.ts";
+import type { InstalledRepo, RepoCiStatusSnapshot, WebhookAck } from "../types.ts";
 
 const CI_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -30,6 +34,8 @@ function predatesCompletion(
 
 export class RepoCiDO extends DurableObject<Env> {
 	private readonly db: DrizzleSqliteDODatabase<typeof schema>;
+	private readonly rows: RepoCiRows;
+	private readonly sync: SyncEngine;
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
@@ -37,6 +43,33 @@ export class RepoCiDO extends DurableObject<Env> {
 		void ctx.blockConcurrencyWhile(async () => {
 			await migrate(this.db, repoCiMigrations);
 		});
+		this.rows = new RepoCiRows(this.db);
+
+		const state: SyncStateStore = {
+			read: () => this.readState() ?? null,
+			patch: (values) => this.patchState(values),
+		};
+		const jitterKey = ctx.id.toString();
+		this.sync = new SyncEngine(
+			ctx.storage,
+			this.db,
+			state,
+			new RepoUpstream(env.GITHUB_API_ORIGIN, state, jitterKey),
+			repoCiPhases(this.rows, CI_RETENTION_MS),
+			jitterKey,
+		);
+	}
+
+	private readState(): typeof schema.ciState.$inferSelect | undefined {
+		return this.db.select().from(schema.ciState).where(eq(schema.ciState.id, 1)).get();
+	}
+
+	private patchState(values: Partial<typeof schema.ciState.$inferInsert>): void {
+		this.db
+			.update(schema.ciState)
+			.set({ ...values, updatedAt: Date.now() })
+			.where(eq(schema.ciState.id, 1))
+			.run();
 	}
 
 	private ensureCiState(installationId: number, repoId: number, fullName: string): void {
@@ -48,14 +81,12 @@ export class RepoCiDO extends DurableObject<Env> {
 				installationId,
 				repoId,
 				fullName: fullName.toLowerCase(),
-				lastWebhookAt: now,
 				updatedAt: now,
 			})
 			.onConflictDoUpdate({
 				target: schema.ciState.id,
 				set: {
 					fullName: fullName.toLowerCase(),
-					lastWebhookAt: now,
 					updatedAt: now,
 				},
 			})
@@ -88,36 +119,13 @@ export class RepoCiDO extends DurableObject<Env> {
 		const fullName = asString(repoObj?.full_name);
 		if (installationId !== null && repoId !== null && fullName) {
 			this.ensureCiState(installationId, repoId, fullName);
+			this.patchState({ lastWebhookAt: now });
 		}
 
 		if (event === "check_suite") {
 			const suite = asRecord(payload.check_suite);
-			const suiteId = asNumber(suite?.id);
-			const headSha = asString(suite?.head_sha);
-			if (suite && suiteId !== null && headSha) {
-				this.db
-					.insert(schema.checkSuites)
-					.values({
-						suiteId,
-						headSha,
-						headBranch: asString(suite.head_branch),
-						status: asString(suite.status),
-						conclusion: asString(suite.conclusion),
-						updatedAt: asString(suite.updated_at) ?? nowIso,
-						payloadJson: JSON.stringify(suite),
-					})
-					.onConflictDoUpdate({
-						target: schema.checkSuites.suiteId,
-						set: {
-							headBranch: asString(suite.head_branch),
-							status: asString(suite.status),
-							conclusion: asString(suite.conclusion),
-							updatedAt: asString(suite.updated_at) ?? nowIso,
-							payloadJson: JSON.stringify(suite),
-						},
-						setWhere: lte(schema.checkSuites.updatedAt, asString(suite.updated_at) ?? nowIso),
-					})
-					.run();
+			if (suite) {
+				this.rows.upsertCheckSuite(suite);
 			}
 		} else if (event === "check_run") {
 			const run = asRecord(payload.check_run);
@@ -162,35 +170,8 @@ export class RepoCiDO extends DurableObject<Env> {
 			}
 		} else if (event === "workflow_run") {
 			const run = asRecord(payload.workflow_run);
-			const runId = asNumber(run?.id);
-			const headSha = asString(run?.head_sha);
-			if (run && runId !== null && headSha) {
-				this.db
-					.insert(schema.workflowRuns)
-					.values({
-						runId,
-						workflowId: asNumber(run.workflow_id),
-						name: asString(run.name),
-						headBranch: asString(run.head_branch),
-						headSha,
-						event: asString(run.event),
-						status: asString(run.status),
-						conclusion: asString(run.conclusion),
-						createdAt: asString(run.created_at) ?? nowIso,
-						updatedAt: asString(run.updated_at) ?? nowIso,
-						payloadJson: JSON.stringify(run),
-					})
-					.onConflictDoUpdate({
-						target: schema.workflowRuns.runId,
-						set: {
-							status: asString(run.status),
-							conclusion: asString(run.conclusion),
-							updatedAt: asString(run.updated_at) ?? nowIso,
-							payloadJson: JSON.stringify(run),
-						},
-						setWhere: lte(schema.workflowRuns.updatedAt, asString(run.updated_at) ?? nowIso),
-					})
-					.run();
+			if (run) {
+				this.rows.upsertWorkflowRun(run);
 			}
 		} else if (event === "workflow_job") {
 			const job = asRecord(payload.workflow_job);
@@ -461,7 +442,7 @@ export class RepoCiDO extends DurableObject<Env> {
 	}
 
 	async getStatus(): Promise<RepoCiStatusSnapshot | null> {
-		const state = this.db.select().from(schema.ciState).where(eq(schema.ciState.id, 1)).get();
+		const state = this.readState();
 		if (!state) {
 			return null;
 		}
@@ -477,6 +458,13 @@ export class RepoCiDO extends DurableObject<Env> {
 			fullName: state.fullName,
 			lastWebhookAt: state.lastWebhookAt,
 			lastPrunedAt: state.lastPrunedAt,
+			backfillStatus: state.backfillStatus,
+			backfill: this.sync.progress(),
+			lastReconciledAt: state.lastReconciledAt,
+			nextAlarmAt: await this.ctx.storage.getAlarm(),
+			rateLimitRemaining: state.rateLimitRemaining,
+			rateLimitResetAt: state.rateLimitResetAt,
+			rateLimitPausedUntil: state.rateLimitPausedUntil,
 			counts: {
 				checkSuites: countOf(schema.checkSuites),
 				checkRuns: countOf(schema.checkRuns),
@@ -488,8 +476,34 @@ export class RepoCiDO extends DurableObject<Env> {
 		};
 	}
 
+	/** Starts, resumes or hastens background sync of recent CI history; idempotent. */
+	async startSync(identity: InstalledRepo, delayMs = 1_000): Promise<{ scheduledAt: number }> {
+		this.ensureCiState(identity.installationId, identity.repoId, identity.fullName);
+		this.sync.requestRun();
+		const scheduledAt = Date.now() + Math.max(0, delayMs);
+		await this.ctx.storage.setAlarm(scheduledAt);
+		return { scheduledAt };
+	}
+
+	/** Ends background sync when the App loses access; retention pruning carries on. */
+	async stopSync(): Promise<void> {
+		this.sync.stop();
+		await this.ctx.storage.setAlarm(Date.now() + PRUNE_INTERVAL_MS);
+	}
+
+	/** Retention pruning and background sync share the object's single alarm. */
 	async alarm(): Promise<void> {
 		const now = Date.now();
+		let nextPrune = (this.readState()?.lastPrunedAt ?? 0) + PRUNE_INTERVAL_MS;
+		if (nextPrune <= now) {
+			this.prune(now);
+			nextPrune = now + PRUNE_INTERVAL_MS;
+		}
+		const nextSync = await this.sync.tick();
+		await this.ctx.storage.setAlarm(Math.min(nextPrune, nextSync ?? nextPrune));
+	}
+
+	private prune(now: number): void {
 		const cutoffIso = new Date(now - CI_RETENTION_MS).toISOString();
 
 		this.db.delete(schema.checkRuns).where(lt(schema.checkRuns.updatedAt, cutoffIso)).run();
@@ -506,12 +520,6 @@ export class RepoCiDO extends DurableObject<Env> {
 			.where(lt(schema.ciWebhookDeliveries.receivedAt, now - CI_RETENTION_MS))
 			.run();
 
-		this.db
-			.update(schema.ciState)
-			.set({ lastPrunedAt: now, updatedAt: now })
-			.where(eq(schema.ciState.id, 1))
-			.run();
-
-		await this.ctx.storage.setAlarm(now + PRUNE_INTERVAL_MS);
+		this.patchState({ lastPrunedAt: now });
 	}
 }
