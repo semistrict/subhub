@@ -52,6 +52,18 @@ export function buildLinkHeader(
 	return links.length > 0 ? links.join(", ") : null;
 }
 
+/**
+ * Points an upstream `Link` header back at Subhub. GitHub links to its own origin, often under
+ * `/repositories/:id`, where a Subhub API key is useless; only the query names the page.
+ */
+export function rewriteUpstreamLinkHeader(link: string, requestUrl: URL): string {
+	return link.replace(/<([^>]+)>/g, (_match, target: string) => {
+		const rewritten = new URL(requestUrl);
+		rewritten.search = new URL(target).search;
+		return `<${rewritten.toString()}>`;
+	});
+}
+
 export type CacheStatus = "HIT" | "MISS" | "REVALIDATED" | "WRITE_THROUGH" | "PROXY" | "ARTIFACTS";
 
 export function jsonArrayBody(itemsJson: string[]): string {

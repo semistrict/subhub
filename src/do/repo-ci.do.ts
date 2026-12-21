@@ -1,29 +1,31 @@
 import { DurableObject } from "cloudflare:workers";
-import { and, desc, eq, lt, sql } from "drizzle-orm";
+import { and, desc, eq, lt, lte, sql } from "drizzle-orm";
 import type { SQLiteTable } from "drizzle-orm/sqlite-core";
 import { drizzle, type DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import repoCiMigrations from "../../drizzle/repo-ci/migrations.js";
 import * as schema from "../db/repo-ci.schema.ts";
+import { type AnyRecord, asNumber, asRecord, asString } from "../lib/json.ts";
 import type { RepoCiStatusSnapshot, WebhookAck } from "../types.ts";
 
 const CI_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
-type AnyRecord = Record<string, unknown>;
-
-function asRecord(value: unknown): AnyRecord | null {
-	return value !== null && typeof value === "object" && !Array.isArray(value)
-		? (value as AnyRecord)
-		: null;
-}
-
-function asString(value: unknown): string | null {
-	return typeof value === "string" ? value : null;
-}
-
-function asNumber(value: unknown): number | null {
-	return typeof value === "number" && Number.isFinite(value) ? value : null;
+/**
+ * Check runs and jobs carry no `updated_at`, so spot an out-of-order `queued`/`in_progress` event
+ * by its attempt having started no later than the stored one finished.
+ */
+function predatesCompletion(
+	incoming: AnyRecord,
+	stored: { completedAt: string | null } | undefined,
+): boolean {
+	const startedAt = asString(incoming.started_at);
+	return Boolean(
+		stored?.completedAt &&
+		!asString(incoming.completed_at) &&
+		startedAt &&
+		startedAt <= stored.completedAt,
+	);
 }
 
 export class RepoCiDO extends DurableObject<Env> {
@@ -113,6 +115,7 @@ export class RepoCiDO extends DurableObject<Env> {
 							updatedAt: asString(suite.updated_at) ?? nowIso,
 							payloadJson: JSON.stringify(suite),
 						},
+						setWhere: lte(schema.checkSuites.updatedAt, asString(suite.updated_at) ?? nowIso),
 					})
 					.run();
 			}
@@ -120,7 +123,15 @@ export class RepoCiDO extends DurableObject<Env> {
 			const run = asRecord(payload.check_run);
 			const checkRunId = asNumber(run?.id);
 			const headSha = asString(run?.head_sha);
-			if (run && checkRunId !== null && headSha) {
+			const stored =
+				checkRunId !== null
+					? this.db
+							.select({ completedAt: schema.checkRuns.completedAt })
+							.from(schema.checkRuns)
+							.where(eq(schema.checkRuns.checkRunId, checkRunId))
+							.get()
+					: undefined;
+			if (run && checkRunId !== null && headSha && !predatesCompletion(run, stored)) {
 				const suite = asRecord(run.check_suite);
 				this.db
 					.insert(schema.checkRuns)
@@ -177,6 +188,7 @@ export class RepoCiDO extends DurableObject<Env> {
 							updatedAt: asString(run.updated_at) ?? nowIso,
 							payloadJson: JSON.stringify(run),
 						},
+						setWhere: lte(schema.workflowRuns.updatedAt, asString(run.updated_at) ?? nowIso),
 					})
 					.run();
 			}
@@ -184,7 +196,15 @@ export class RepoCiDO extends DurableObject<Env> {
 			const job = asRecord(payload.workflow_job);
 			const jobId = asNumber(job?.id);
 			const runId = asNumber(job?.run_id);
-			if (job && jobId !== null && runId !== null) {
+			const stored =
+				jobId !== null
+					? this.db
+							.select({ completedAt: schema.workflowJobs.completedAt })
+							.from(schema.workflowJobs)
+							.where(eq(schema.workflowJobs.jobId, jobId))
+							.get()
+					: undefined;
+			if (job && jobId !== null && runId !== null && !predatesCompletion(job, stored)) {
 				this.db
 					.insert(schema.workflowJobs)
 					.values({
@@ -262,7 +282,8 @@ export class RepoCiDO extends DurableObject<Env> {
 					.onConflictDoUpdate({
 						target: schema.deployments.deploymentId,
 						set: {
-							latestState: asString(depStatus?.state),
+							// A late or redelivered `deployment` event carries no status; keep the known one
+							...(depStatus ? { latestState: asString(depStatus.state) } : {}),
 							updatedAt: asString(depStatus?.updated_at) ?? asString(dep.updated_at) ?? nowIso,
 							payloadJson: JSON.stringify(dep),
 						},
@@ -390,7 +411,8 @@ export class RepoCiDO extends DurableObject<Env> {
 			.select()
 			.from(schema.commitStatuses)
 			.where(eq(schema.commitStatuses.sha, sha))
-			.orderBy(desc(schema.commitStatuses.updatedAt))
+			// Statuses posted within one second share a timestamp; the higher ID is the later one
+			.orderBy(desc(schema.commitStatuses.updatedAt), desc(schema.commitStatuses.statusId))
 			.all();
 
 		const latestByContext = new Map<string, (typeof rows)[number]>();
@@ -477,6 +499,11 @@ export class RepoCiDO extends DurableObject<Env> {
 		this.db
 			.delete(schema.commitStatuses)
 			.where(lt(schema.commitStatuses.updatedAt, cutoffIso))
+			.run();
+		this.db.delete(schema.deployments).where(lt(schema.deployments.updatedAt, cutoffIso)).run();
+		this.db
+			.delete(schema.ciWebhookDeliveries)
+			.where(lt(schema.ciWebhookDeliveries.receivedAt, now - CI_RETENTION_MS))
 			.run();
 
 		this.db

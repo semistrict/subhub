@@ -1,3 +1,5 @@
+import { type AnyRecord, asNumber } from "./json.ts";
+
 export interface GitHubRateLimitInfo {
 	limit: number | null;
 	remaining: number | null;
@@ -26,6 +28,18 @@ const FORWARDED_RESPONSE_HEADERS = [
 	"x-poll-interval",
 ];
 
+/** `push` payloads give repository timestamps as Unix seconds; the REST API always uses ISO 8601. */
+export function normalizeRepositoryPayload(repo: AnyRecord): AnyRecord {
+	const normalized = { ...repo };
+	for (const key of ["created_at", "updated_at", "pushed_at"]) {
+		const seconds = asNumber(repo[key]);
+		if (seconds !== null) {
+			normalized[key] = new Date(seconds * 1000).toISOString().replace(".000Z", "Z");
+		}
+	}
+	return normalized;
+}
+
 export function parseRateLimitHeaders(headers: Headers): GitHubRateLimitInfo {
 	const parseNum = (name: string): number | null => {
 		const val = headers.get(name);
@@ -47,20 +61,28 @@ export function parseRateLimitHeaders(headers: Headers): GitHubRateLimitInfo {
 	};
 }
 
+/**
+ * How long background sync should wait to leave the installation's rate limit to interactive
+ * traffic, or `null` to go ahead. `jitterSeed` (a repo ID) spreads out repos sharing one reset time.
+ */
 export function shouldBackoffBackgroundSync(
 	remaining: number | null,
 	resetAt: number | null,
+	jitterSeed: number,
 	safetyWatermark = 500,
 ): number | null {
 	if (remaining === null || remaining >= safetyWatermark) {
 		return null;
 	}
-	const now = Date.now();
-	if (resetAt !== null && resetAt > now) {
-		// Add 5-30s deterministic jitter spread so repos don't wake in lockstep
-		return resetAt - now + 5_000;
+	if (resetAt === null) {
+		return 60_000;
 	}
-	return 60_000;
+	const untilReset = resetAt - Date.now();
+	if (untilReset <= 0) {
+		// The window has reset since `remaining` was recorded, so that number no longer applies
+		return null;
+	}
+	return untilReset + 5_000 + (jitterSeed % 26) * 1_000;
 }
 
 export async function callUpstreamGitHub(opts: {
