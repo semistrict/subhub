@@ -27,6 +27,23 @@ function expectAbout(actual: number | null, expectedMs: number): void {
 }
 
 // Backfill and reconciliation themselves are covered in backfill.test.ts.
+describe("RepoDO alarm", () => {
+	it("serves background sync and the Git mirror, whichever is due first", async () => {
+		const { installationId, repoId, fullName, repoStub } = repo;
+		const identity = { installationId, repoId, owner: "acme", name: "widgets", fullName };
+		await repoStub.requestGitMirror(10 * MINUTE_MS);
+		await repoStub.startSync(identity, 5 * MINUTE_MS);
+		expectAbout(await untilAlarm(repoStub), 5 * MINUTE_MS);
+
+		// A webhook re-arms the alarm; it must not lose or hasten either job.
+		await repo.webhook("label", { action: "created", label: { id: 1, name: "bug" } });
+		expectAbout(await untilAlarm(repoStub), 5 * MINUTE_MS);
+
+		await repoStub.stopSync();
+		expectAbout(await untilAlarm(repoStub), 10 * MINUTE_MS);
+	});
+});
+
 describe("admin sync endpoint", () => {
 	it("schedules both objects", async () => {
 		const res = await adminFetch(`/installations/${repo.installationId}/repos/acme/widgets/sync`, {

@@ -11,7 +11,7 @@ import { signGitHubWebhookSignature } from "../src/lib/crypto.ts";
 import { deterministicJitterMs, parseRateLimit } from "../src/lib/rate-limit.ts";
 import { MAX_REQUESTS_PER_TICK, RECONCILE_INTERVAL_MS } from "../src/sync/engine.ts";
 import type { RepoCiStatusSnapshot, RepoStatusSnapshot, SyncSnapshot } from "../src/types.ts";
-import { FakeGitHub } from "./fake-github.ts";
+import { FakeGitHubApi } from "./support/fake-github-api.ts";
 
 const INSTALLATION_ID = 31;
 const REPO_ID = 77;
@@ -70,14 +70,23 @@ function phase(status: SyncSnapshot | null, name: string) {
 	return status?.backfill?.phases.find((p) => p.name === name);
 }
 
+/** Fires `RepoDO`'s alarm with sync due, leaving out the Git mirror that shares the alarm. */
+async function wakeRepo(): Promise<boolean> {
+	await runInDurableObject(repo(), (_, state) => {
+		state.storage.sql.exec("DELETE FROM git_mirror");
+		state.storage.sql.exec(
+			"UPDATE repo_state SET reconcile_due_at = 1 WHERE reconcile_due_at IS NOT NULL",
+		);
+	});
+	return runDurableObjectAlarm(repo());
+}
+
 /** Fires alarms until the pass ends or something other than the page budget interrupts it. */
-async function runPass(
-	stub: ReturnType<typeof repo> | ReturnType<typeof ci>,
-): Promise<{ ticks: number; status: SyncSnapshot }> {
+async function runPass(target: "repo" | "ci"): Promise<{ ticks: number; status: SyncSnapshot }> {
 	vi.setSystemTime(Date.now() + 1000); // The faked clock stands still between passes otherwise.
 	for (let ticks = 1; ticks <= 50; ticks++) {
-		expect(await runDurableObjectAlarm(stub)).toBe(true);
-		const status = (await stub.getStatus())!;
+		expect(await (target === "repo" ? wakeRepo() : runDurableObjectAlarm(ci()))).toBe(true);
+		const status = (await (target === "repo" ? repo() : ci()).getStatus())!;
 		if (status.backfillStatus !== "syncing") {
 			return { ticks, status };
 		}
@@ -85,7 +94,7 @@ async function runPass(
 	throw new Error("Sync pass did not end");
 }
 
-function seedRepository(github: FakeGitHub): void {
+function seedRepository(github: FakeGitHubApi): void {
 	github.object("", REPOSITORY);
 	github.list(
 		"/labels",
@@ -160,14 +169,14 @@ function seedRepository(github: FakeGitHub): void {
 }
 
 describe("resumable backfill and reconciliation", () => {
-	let github: FakeGitHub;
+	let github: FakeGitHubApi;
 
 	beforeEach(async () => {
 		// A clock ahead of the runtime's keeps scheduled alarms from firing on their own; noon keeps
 		// tests clear of a date change.
 		const now = (Math.ceil(Date.now() / DAY) + 1.5) * DAY;
 		vi.useFakeTimers({ toFake: ["Date"], now });
-		github = new FakeGitHub(FULL_NAME, REPO_ID);
+		github = new FakeGitHubApi(FULL_NAME, REPO_ID);
 		github.resetAt = Math.ceil(Date.now() / 1000) * 1000 + 30 * MINUTE;
 		seedRepository(github);
 		await installation().ensureInstallation({ installationId: INSTALLATION_ID });
@@ -191,7 +200,7 @@ describe("resumable backfill and reconciliation", () => {
 		expect((await fetchStatus()).repo).toMatchObject({ backfillStatus: "scheduled" });
 
 		// One alarm spends its request budget and leaves a cursor in the middle of the issues.
-		await runDurableObjectAlarm(repo());
+		await wakeRepo();
 		expect(github.requests).toHaveLength(MAX_REQUESTS_PER_TICK);
 		const partial = (await fetchStatus()).repo;
 		expect(partial).toMatchObject({
@@ -204,7 +213,7 @@ describe("resumable backfill and reconciliation", () => {
 		expect(partial.counts.issues).toBe(phase(partial, "issues")!.pages * 2);
 
 		await evictDurableObject(repo());
-		await runPass(repo());
+		await runPass("repo");
 
 		const done = (await fetchStatus()).repo;
 		expect(done).toMatchObject({
@@ -231,11 +240,11 @@ describe("resumable backfill and reconciliation", () => {
 
 	it("reconciles for free while nothing changed, then applies additions, edits and deletions", async () => {
 		await repo().startSync(IDENTITY);
-		await runPass(repo());
-		await runPass(repo()); // First incremental pass establishes the `since` URLs.
+		await runPass("repo");
+		await runPass("repo"); // First incremental pass establishes the `since` URLs.
 
 		github.requests.length = 0;
-		const { status: idle } = await runPass(repo());
+		const { status: idle } = await runPass("repo");
 		expect(idle.backfill).toMatchObject({ mode: "reconcile" });
 		expect(github.requests.map((r) => r.status)).toEqual(github.requests.map(() => 304));
 		expect((await repo().getStatus())!.counts).toMatchObject({ issues: 23, labels: 3, refs: 4 });
@@ -247,7 +256,7 @@ describe("resumable backfill and reconciliation", () => {
 		github.list("/branches", [{ name: "main", commit: { sha: "9".repeat(40) }, protected: true }]);
 		const changed = { state: "closed", created_at: ago(1000), updated_at: ago(1) };
 		github.list("/issues", [{ ...changed, id: 1001, number: 1, title: "Edited" }]);
-		await runPass(repo());
+		await runPass("repo");
 
 		const labels = await repo().listLabels({ offset: 0, limit: 10 });
 		expect(labels.itemsJson.map((json) => JSON.parse(json))).toMatchObject([
@@ -266,7 +275,7 @@ describe("resumable backfill and reconciliation", () => {
 			github.remaining = path === "/issues" ? 499 : 5000;
 			return undefined;
 		};
-		const { status } = await runPass(repo());
+		const { status } = await runPass("repo");
 		expect(status.backfillStatus).toBe("rate_limited");
 		expect(status.rateLimitRemaining).toBe(499);
 		expect(status.rateLimitPausedUntil).toBeGreaterThan(github.resetAt);
@@ -276,14 +285,14 @@ describe("resumable backfill and reconciliation", () => {
 
 		// An early wake-up must not spend quota.
 		const before = github.requests.length;
-		await runDurableObjectAlarm(repo());
+		await wakeRepo();
 		expect(github.requests).toHaveLength(before);
 		expect((await repo().getStatus())!.nextAlarmAt).toBe(status.rateLimitPausedUntil);
 
 		vi.setSystemTime(status.rateLimitPausedUntil! + 1);
 		github.intercept = () => undefined;
 		github.remaining = 5000;
-		expect((await runPass(repo())).status.backfillStatus).toBe("synced");
+		expect((await runPass("repo")).status.backfillStatus).toBe("synced");
 		expect(github.paths()[before]).toBe("/issues#2");
 		expect((await repo().getStatus())!.counts.issues).toBe(23);
 	});
@@ -292,7 +301,7 @@ describe("resumable backfill and reconciliation", () => {
 		await repo().startSync(IDENTITY);
 		github.intercept = (path) =>
 			path === "/labels" ? { status: 429, headers: { "retry-after": "600" } } : undefined;
-		const first = (await runPass(repo())).status;
+		const first = (await runPass("repo")).status;
 		expect(first.backfillStatus).toBe("rate_limited");
 		expect(first.rateLimitPausedUntil).toBeGreaterThan(Date.now() + 10 * MINUTE);
 		expect(first.rateLimitPausedUntil).toBeLessThanOrEqual(Date.now() + 11 * MINUTE);
@@ -304,7 +313,7 @@ describe("resumable backfill and reconciliation", () => {
 		let pausedUntil = first.rateLimitPausedUntil!;
 		for (let i = 0; i < 2; i++) {
 			vi.setSystemTime(pausedUntil + 1);
-			const { status } = await runPass(repo());
+			const { status } = await runPass("repo");
 			expect(status.backfillStatus).toBe("rate_limited");
 			pausedUntil = status.rateLimitPausedUntil!;
 			waits.push(pausedUntil - Date.now());
@@ -313,7 +322,7 @@ describe("resumable backfill and reconciliation", () => {
 
 		vi.setSystemTime(pausedUntil + 1);
 		github.intercept = () => undefined;
-		const { status } = await runPass(repo());
+		const { status } = await runPass("repo");
 		expect(status.backfillStatus).toBe("synced");
 		expect(phase(status, "labels")).toMatchObject({ status: "done", items: 3 });
 	});
@@ -325,7 +334,7 @@ describe("resumable backfill and reconciliation", () => {
 			"x-ratelimit-reset": String(github.resetAt / 1000),
 		});
 		await repo().observeRateLimit(parseRateLimit(200, headers, ""));
-		expect((await runPass(repo())).status.backfillStatus).toBe("rate_limited");
+		expect((await runPass("repo")).status.backfillStatus).toBe("rate_limited");
 		expect(github.requests).toHaveLength(0);
 
 		// Other quota buckets say nothing about REST headroom.
@@ -345,7 +354,7 @@ describe("resumable backfill and reconciliation", () => {
 			}
 			return path === "/branches" && outage ? { status: 502, body: {} } : undefined;
 		};
-		const { status: down } = await runPass(repo());
+		const { status: down } = await runPass("repo");
 		expect(down).toMatchObject({
 			backfillStatus: "retrying",
 			rateLimitPausedUntil: null,
@@ -354,7 +363,7 @@ describe("resumable backfill and reconciliation", () => {
 		expect(down.nextAlarmAt).toBeGreaterThan(Date.now());
 
 		outage = false;
-		const { status } = await runPass(repo());
+		const { status } = await runPass("repo");
 		expect(status.backfillStatus).toBe("synced");
 		expect(phase(status, "releases")).toMatchObject({ status: "skipped", skippedListings: 1 });
 		expect(phase(status, "branches")).toMatchObject({ status: "done", items: 3 });
@@ -363,7 +372,7 @@ describe("resumable backfill and reconciliation", () => {
 	it("reports an inaccessible repo as failed, with a single request per attempt", async () => {
 		github.intercept = () => ({ status: 404, body: { message: "Not Found" } });
 		await repo().startSync(IDENTITY);
-		const { status } = await runPass(repo());
+		const { status } = await runPass("repo");
 		expect(status).toMatchObject({ backfillStatus: "failed", lastReconciledAt: null });
 		expect(status.nextAlarmAt).toBeGreaterThan(Date.now());
 		expect(github.requests).toHaveLength(1);
@@ -376,12 +385,12 @@ describe("resumable backfill and reconciliation", () => {
 			});
 		await setExpiry(0);
 		await repo().startSync(IDENTITY);
-		const { status } = await runPass(repo());
+		const { status } = await runPass("repo");
 		expect(status.backfillStatus).toBe("awaiting_credentials");
 		expect(status.nextAlarmAt).toBeGreaterThan(Date.now());
 
 		await setExpiry(Date.now() + DAY);
-		expect((await runPass(repo())).status.backfillStatus).toBe("synced");
+		expect((await runPass("repo")).status.backfillStatus).toBe("synced");
 	});
 
 	it("never lets a background page overwrite fresher webhook data", async () => {
@@ -404,7 +413,7 @@ describe("resumable backfill and reconciliation", () => {
 			}
 			return undefined;
 		};
-		await runPass(repo());
+		await runPass("repo");
 		await pushed;
 		expect(JSON.parse((await repo().getIssueJson(1))!)).toMatchObject({ title: "From webhook" });
 		expect((await repo().getRef("heads/main"))!.object.sha).toBe("e".repeat(40));
@@ -413,7 +422,7 @@ describe("resumable backfill and reconciliation", () => {
 	it("serves listing-shaped pull requests through the proxy, not as complete ones", async () => {
 		await sendWebhook("installation", { action: "created", repositories: [REPOSITORY] });
 		await runDurableObjectAlarm(installation());
-		await runPass(repo());
+		await runPass("repo");
 		github.object("/pulls/22", { number: 22, merged: false, mergeable: true });
 		const { token } = await installation().issueApiKey({
 			installationId: INSTALLATION_ID,
@@ -437,7 +446,7 @@ describe("resumable backfill and reconciliation", () => {
 			repositories_added: [REPOSITORY],
 		});
 		await runDurableObjectAlarm(installation());
-		await runDurableObjectAlarm(repo());
+		await wakeRepo();
 		const spent = github.requests.length;
 		expect(spent).toBeGreaterThan(0);
 
@@ -446,11 +455,11 @@ describe("resumable backfill and reconciliation", () => {
 			repositories_removed: [REPOSITORY],
 		});
 		await runDurableObjectAlarm(installation());
+		await wakeRepo();
 		expect(await repo().getStatus()).toMatchObject({
 			backfillStatus: "stopped",
 			nextAlarmAt: null,
 		});
-		expect(await runDurableObjectAlarm(repo())).toBe(false);
 		await runDurableObjectAlarm(ci());
 		expect(github.requests).toHaveLength(spent);
 	});
@@ -476,7 +485,9 @@ describe("resumable backfill and reconciliation", () => {
 		await sendWebhook("installation", { action: "created", repositories: [REPOSITORY] });
 		await sendWebhook("installation", { action: "deleted", repositories: [REPOSITORY] });
 		await runDurableObjectAlarm(installation());
-		expect(await runDurableObjectAlarm(repo())).toBe(false);
+		await wakeRepo();
+		expect(github.requests).toHaveLength(0);
+		expect((await repo().getStatus())!.nextAlarmAt).toBeNull();
 		expect(await installation().resolveRepo(FULL_NAME)).toBeNull();
 	});
 
@@ -534,7 +545,7 @@ describe("resumable backfill and reconciliation", () => {
 		});
 
 		await ci().startSync(IDENTITY);
-		const { status } = await runPass(ci());
+		const { status } = await runPass("ci");
 		expect(status.backfillStatus).toBe("synced");
 		expect(phase(status, "workflow_runs")).toMatchObject({ pages: 2, items: 3, status: "done" });
 		expect(phase(status, "check_suites")).toMatchObject({ items: 3, skippedListings: 1 });
@@ -545,12 +556,12 @@ describe("resumable backfill and reconciliation", () => {
 		expect(status.nextAlarmAt).toBeLessThan(Date.now() + 2 * RECONCILE_INTERVAL_MS);
 
 		github.requests.length = 0;
-		await runPass(ci());
+		await runPass("ci");
 		expect(github.requests.filter((r) => r.path === "/actions/runs").map((r) => r.status)).toEqual([
 			200, 200,
 		]);
 		github.requests.length = 0;
-		await runPass(ci());
+		await runPass("ci");
 		expect(github.requests.filter((r) => r.path === "/actions/runs").map((r) => r.status)).toEqual([
 			304, 304,
 		]);

@@ -6,8 +6,12 @@ import installationMigrations from "../../drizzle/installation/migrations.js";
 import * as schema from "../db/installation.schema.ts";
 import { repoCiDoName, repoDoName } from "../lib/auth.ts";
 import { buildApiKeyToken, sha256Hex, signGitHubAppJwt } from "../lib/crypto.ts";
-import { callUpstreamGitHub, normalizeRepositoryPayload } from "../lib/github.ts";
-import { type AnyRecord, asNumber, asRecord, asString, recordsIn } from "../lib/json.ts";
+import {
+	callUpstreamGitHub,
+	normalizeRepositoryPayload,
+	parseRepoIdentity,
+} from "../lib/github.ts";
+import { type AnyRecord, asNumber, asRecord, asRecords, asString } from "../lib/json.ts";
 import { backgroundPauseUntil } from "../lib/rate-limit.ts";
 import type {
 	ApiKeyScope,
@@ -23,29 +27,6 @@ const SYNC_DISPATCH_BATCH = 25;
 /** Spreads the first requests of repos that share this installation's quota. */
 const SYNC_START_SPACING_MS = 500;
 const SYNC_DISPATCH_RETRY_MS = 30_000;
-
-function parseRepoNames(repo: AnyRecord): {
-	repoId: number;
-	owner: string;
-	name: string;
-	fullName: string;
-} | null {
-	const repoId = asNumber(repo.id);
-	const fullNameRaw = asString(repo.full_name);
-	const nameRaw = asString(repo.name);
-	const ownerObj = asRecord(repo.owner);
-	const ownerRaw = asString(ownerObj?.login) ?? (fullNameRaw ? fullNameRaw.split("/")[0] : null);
-	if (repoId === null || !ownerRaw || !nameRaw) {
-		return null;
-	}
-	const fullName = (fullNameRaw ?? `${ownerRaw}/${nameRaw}`).toLowerCase();
-	return {
-		repoId,
-		owner: ownerRaw.toLowerCase(),
-		name: nameRaw.toLowerCase(),
-		fullName,
-	};
-}
 
 export class InstallationDO extends DurableObject<Env> {
 	private readonly db: DrizzleSqliteDODatabase<typeof schema>;
@@ -287,7 +268,7 @@ export class InstallationDO extends DurableObject<Env> {
 	}
 
 	private upsertRepositoryRecord(repoPayload: AnyRecord): RepoResolution | null {
-		const parsed = parseRepoNames(repoPayload);
+		const parsed = parseRepoIdentity(repoPayload);
 		if (!parsed) {
 			return null;
 		}
@@ -535,7 +516,7 @@ export class InstallationDO extends DurableObject<Env> {
 					.where(isNull(schema.repositories.removedAt))
 					.run();
 			} else {
-				for (const repo of recordsIn(payload.repositories)) {
+				for (const repo of asRecords(payload.repositories)) {
 					this.upsertRepositoryRecord(repo);
 				}
 				if (action === "suspend") {
@@ -545,13 +526,13 @@ export class InstallationDO extends DurableObject<Env> {
 				}
 			}
 		} else if (event === "installation_repositories") {
-			for (const repo of recordsIn(payload.repositories_added)) {
+			for (const repo of asRecords(payload.repositories_added)) {
 				const added = this.upsertRepositoryRecord(repo);
 				if (added) {
 					this.requestSync("start", [added.repoId]);
 				}
 			}
-			for (const repo of recordsIn(payload.repositories_removed)) {
+			for (const repo of asRecords(payload.repositories_removed)) {
 				const repoId = asNumber(repo.id);
 				if (repoId !== null) {
 					this.removeRepository(repoId, now);

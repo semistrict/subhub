@@ -94,18 +94,46 @@ function base64UrlEncode(data: Uint8Array): string {
 	return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
-function decodePemToDer(pem: string): ArrayBuffer {
-	const normalized = pem
-		.replace(/\\n/g, "\n")
-		.replace(/-----BEGIN [A-Z ]+-----/g, "")
-		.replace(/-----END [A-Z ]+-----/g, "")
-		.replace(/\s+/g, "");
-	const binary = atob(normalized);
-	const bytes = new Uint8Array(binary.length);
-	for (let i = 0; i < binary.length; i++) {
-		bytes[i] = binary.charCodeAt(i);
+function concatBytes(...parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
+	const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+	let offset = 0;
+	for (const part of parts) {
+		out.set(part, offset);
+		offset += part.length;
 	}
-	return bytes.buffer;
+	return out;
+}
+
+function derEncode(tag: number, content: Uint8Array): Uint8Array<ArrayBuffer> {
+	const length: number[] = [];
+	if (content.length < 0x80) {
+		length.push(content.length);
+	} else {
+		for (let rest = content.length; rest > 0; rest >>= 8) {
+			length.unshift(rest & 0xff);
+		}
+		length.unshift(0x80 | length.length);
+	}
+	return concatBytes(Uint8Array.of(tag, ...length), content);
+}
+
+// PKCS#8 header for RSA keys: INTEGER 0, then SEQUENCE { OID rsaEncryption, NULL }
+const PKCS8_RSA_HEADER = fromHex("020100300d06092a864886f70d0101010500")!;
+
+/**
+ * Decodes an RSA private key PEM to the PKCS#8 DER that WebCrypto imports.
+ * GitHub issues App keys as PKCS#1 (`BEGIN RSA PRIVATE KEY`), which WebCrypto rejects, so those are wrapped.
+ */
+function decodeRsaPrivateKeyPem(pem: string): Uint8Array<ArrayBuffer> {
+	const base64 = pem
+		.replace(/\\n/g, "\n")
+		.replace(/-----(BEGIN|END) [A-Z ]+-----/g, "")
+		.replace(/\s+/g, "");
+	const der = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
+	if (!pem.includes("BEGIN RSA PRIVATE KEY")) {
+		return der;
+	}
+	return derEncode(0x30, concatBytes(PKCS8_RSA_HEADER, derEncode(0x04, der)));
 }
 
 export async function signGitHubAppJwt(appId: string, privateKeyPem: string): Promise<string> {
@@ -123,7 +151,7 @@ export async function signGitHubAppJwt(appId: string, privateKeyPem: string): Pr
 	const signingInput = `${header}.${payload}`;
 	const key = await crypto.subtle.importKey(
 		"pkcs8",
-		decodePemToDer(privateKeyPem),
+		decodeRsaPrivateKeyPem(privateKeyPem),
 		{ name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
 		false,
 		["sign"],

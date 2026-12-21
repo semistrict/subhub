@@ -21,6 +21,13 @@ export function parsePagination(url: URL, defaultPerPage = 30, maxPerPage = 100)
 	};
 }
 
+function pageUrl(url: URL, page: number, perPage: number): string {
+	const target = new URL(url.toString());
+	target.searchParams.set("page", String(page));
+	target.searchParams.set("per_page", String(perPage));
+	return target.toString();
+}
+
 export function buildLinkHeader(
 	url: URL,
 	page: number,
@@ -33,12 +40,7 @@ export function buildLinkHeader(
 	}
 
 	const links: string[] = [];
-	const makeUrl = (targetPage: number): string => {
-		const next = new URL(url.toString());
-		next.searchParams.set("page", String(targetPage));
-		next.searchParams.set("per_page", String(perPage));
-		return next.toString();
-	};
+	const makeUrl = (targetPage: number): string => pageUrl(url, targetPage, perPage);
 
 	if (page > 1) {
 		links.push(`<${makeUrl(page - 1)}>; rel="prev"`);
@@ -59,6 +61,24 @@ export function parseLinkHeader(header: string | null): Record<string, string | 
 		links[match[2]!] = match[1]!;
 	}
 	return links;
+}
+
+/** Builds a `Link` header when only the existence of a next page is known, not the total. */
+export function buildOpenEndedLinkHeader(
+	url: URL,
+	page: number,
+	perPage: number,
+	hasMore: boolean,
+): string | null {
+	const links: string[] = [];
+	if (page > 1) {
+		links.push(`<${pageUrl(url, page - 1, perPage)}>; rel="prev"`);
+		links.push(`<${pageUrl(url, 1, perPage)}>; rel="first"`);
+	}
+	if (hasMore) {
+		links.push(`<${pageUrl(url, page + 1, perPage)}>; rel="next"`);
+	}
+	return links.length > 0 ? links.join(", ") : null;
 }
 
 /**

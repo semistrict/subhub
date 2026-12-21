@@ -1,5 +1,6 @@
 import { and, desc, eq, gte, like, lt } from "drizzle-orm";
 import type { DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
+import type { GitRefListing } from "../lib/git-protocol.ts";
 import { type AnyRecord, asNumber, asRecord, asString } from "../lib/json.ts";
 import * as schema from "./repo.schema.ts";
 import { supersedes, type WriteSource } from "./write-source.ts";
@@ -399,6 +400,32 @@ export class RepoRows {
 			.values({ ref, ...values })
 			.onConflictDoUpdate({ target: schema.gitRefs.ref, set: values })
 			.run();
+	}
+
+	/**
+	 * Adopts the complete ref listing GitHub gave at `observedAt`, repairing webhooks that were missed
+	 * or arrived out of order. Refs written since then are newer and stay untouched.
+	 */
+	reconcileRefs(refs: GitRefListing["refs"], observedAt: number): void {
+		const known = new Map(
+			this.db
+				.select()
+				.from(schema.gitRefs)
+				.all()
+				.map((row) => [row.ref, row]),
+		);
+		for (const [ref, { sha, type }] of refs) {
+			const row = known.get(ref);
+			const isCurrent = row?.sha === sha && row.objectType === type;
+			if (!isCurrent && (!row || row.updatedAt < observedAt)) {
+				this.upsertRef(ref, sha, { objectType: type });
+			}
+		}
+		for (const row of known.values()) {
+			if (!refs.has(row.ref) && row.updatedAt < observedAt) {
+				this.db.delete(schema.gitRefs).where(eq(schema.gitRefs.ref, row.ref)).run();
+			}
+		}
 	}
 
 	/** Pull requests touched at or after `since`, most recently updated first. */

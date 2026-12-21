@@ -1,9 +1,83 @@
 {
 	"version": "6",
 	"dialect": "sqlite",
-	"id": "2d3bd8de-0d68-491a-ac08-f11a3cb054f0",
+	"id": "3500eca3-fd2c-4ca1-b89a-0f7558f000fd",
 	"prevId": "da56a2a8-a522-4b65-8836-c4a93da5c291",
 	"tables": {
+		"git_mirror": {
+			"name": "git_mirror",
+			"columns": {
+				"id": {
+					"name": "id",
+					"type": "integer",
+					"primaryKey": true,
+					"notNull": true,
+					"autoincrement": false
+				},
+				"status": {
+					"name": "status",
+					"type": "text",
+					"primaryKey": false,
+					"notNull": true,
+					"autoincrement": false
+				},
+				"requested_at": {
+					"name": "requested_at",
+					"type": "integer",
+					"primaryKey": false,
+					"notNull": true,
+					"autoincrement": false
+				},
+				"due_at": {
+					"name": "due_at",
+					"type": "integer",
+					"primaryKey": false,
+					"notNull": false,
+					"autoincrement": false
+				},
+				"attempts": {
+					"name": "attempts",
+					"type": "integer",
+					"primaryKey": false,
+					"notNull": true,
+					"autoincrement": false,
+					"default": 0
+				},
+				"last_synced_sha": {
+					"name": "last_synced_sha",
+					"type": "text",
+					"primaryKey": false,
+					"notNull": false,
+					"autoincrement": false
+				},
+				"last_synced_at": {
+					"name": "last_synced_at",
+					"type": "integer",
+					"primaryKey": false,
+					"notNull": false,
+					"autoincrement": false
+				},
+				"last_error": {
+					"name": "last_error",
+					"type": "text",
+					"primaryKey": false,
+					"notNull": false,
+					"autoincrement": false
+				},
+				"updated_at": {
+					"name": "updated_at",
+					"type": "integer",
+					"primaryKey": false,
+					"notNull": true,
+					"autoincrement": false
+				}
+			},
+			"indexes": {},
+			"foreignKeys": {},
+			"compositePrimaryKeys": {},
+			"uniqueConstraints": {},
+			"checkConstraints": {}
+		},
 		"git_refs": {
 			"name": "git_refs",
 			"columns": {
@@ -778,13 +852,6 @@
 					"notNull": false,
 					"autoincrement": false
 				},
-				"rate_limit_paused_until": {
-					"name": "rate_limit_paused_until",
-					"type": "integer",
-					"primaryKey": false,
-					"notNull": false,
-					"autoincrement": false
-				},
 				"backfill_status": {
 					"name": "backfill_status",
 					"type": "text",
@@ -809,6 +876,13 @@
 				},
 				"last_reconciled_at": {
 					"name": "last_reconciled_at",
+					"type": "integer",
+					"primaryKey": false,
+					"notNull": false,
+					"autoincrement": false
+				},
+				"reconcile_due_at": {
+					"name": "reconcile_due_at",
 					"type": "integer",
 					"primaryKey": false,
 					"notNull": false,
@@ -861,64 +935,6 @@
 				}
 			},
 			"indexes": {},
-			"foreignKeys": {},
-			"compositePrimaryKeys": {},
-			"uniqueConstraints": {},
-			"checkConstraints": {}
-		},
-		"sync_pages": {
-			"name": "sync_pages",
-			"columns": {
-				"path": {
-					"name": "path",
-					"type": "text",
-					"primaryKey": true,
-					"notNull": true,
-					"autoincrement": false
-				},
-				"phase": {
-					"name": "phase",
-					"type": "text",
-					"primaryKey": false,
-					"notNull": true,
-					"autoincrement": false
-				},
-				"etag": {
-					"name": "etag",
-					"type": "text",
-					"primaryKey": false,
-					"notNull": true,
-					"autoincrement": false
-				},
-				"link": {
-					"name": "link",
-					"type": "text",
-					"primaryKey": false,
-					"notNull": false,
-					"autoincrement": false
-				},
-				"body_gzip": {
-					"name": "body_gzip",
-					"type": "blob",
-					"primaryKey": false,
-					"notNull": true,
-					"autoincrement": false
-				},
-				"fetched_at": {
-					"name": "fetched_at",
-					"type": "integer",
-					"primaryKey": false,
-					"notNull": true,
-					"autoincrement": false
-				}
-			},
-			"indexes": {
-				"idx_sync_pages_phase": {
-					"name": "idx_sync_pages_phase",
-					"columns": ["phase", "fetched_at"],
-					"isUnique": false
-				}
-			},
 			"foreignKeys": {},
 			"compositePrimaryKeys": {},
 			"uniqueConstraints": {},

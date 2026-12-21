@@ -1,5 +1,5 @@
 import type { RepoRows } from "../db/repo.rows.ts";
-import { type AnyRecord, asRecord, asString, recordsIn, trailingNumber } from "../lib/json.ts";
+import { type AnyRecord, asRecord, asRecords, asString, trailingNumber } from "../lib/json.ts";
 import type { PageOutcome, SyncPhase } from "./engine.ts";
 
 const RECENT_COMMENTS_MS = 90 * 24 * 60 * 60_000;
@@ -16,7 +16,7 @@ export function listingItems(value: unknown): AnyRecord[] {
 	if (!Array.isArray(value)) {
 		throw new Error("Expected a GitHub listing page to be an array");
 	}
-	return recordsIn(value);
+	return asRecords(value);
 }
 
 /**

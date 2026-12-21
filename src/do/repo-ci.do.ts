@@ -10,7 +10,7 @@ import { type AnyRecord, asNumber, asRecord, asString } from "../lib/json.ts";
 import { SyncEngine } from "../sync/engine.ts";
 import { repoCiPhases } from "../sync/repo-ci-phases.ts";
 import { RepoUpstream, type SyncStateStore } from "../sync/repo-upstream.ts";
-import type { RepoCiStatusSnapshot, RepoIdentity, WebhookAck } from "../types.ts";
+import type { InstalledRepo, RepoCiStatusSnapshot, WebhookAck } from "../types.ts";
 
 const CI_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -477,7 +477,7 @@ export class RepoCiDO extends DurableObject<Env> {
 	}
 
 	/** Starts, resumes or hastens background sync of recent CI history; idempotent. */
-	async startSync(identity: RepoIdentity, delayMs = 1_000): Promise<{ scheduledAt: number }> {
+	async startSync(identity: InstalledRepo, delayMs = 1_000): Promise<{ scheduledAt: number }> {
 		this.ensureCiState(identity.installationId, identity.repoId, identity.fullName);
 		this.sync.requestRun();
 		const scheduledAt = Date.now() + Math.max(0, delayMs);

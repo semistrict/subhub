@@ -1,4 +1,4 @@
-import { type AnyRecord, asNumber } from "./json.ts";
+import { type AnyRecord, asNumber, asRecord, asString } from "./json.ts";
 import { type GitHubRateLimitInfo, parseRateLimit } from "./rate-limit.ts";
 
 export interface UpstreamGitHubResponse {
@@ -21,6 +21,33 @@ const FORWARDED_RESPONSE_HEADERS = [
 	"x-github-media-type",
 	"x-poll-interval",
 ];
+
+export interface RepoIdentity {
+	repoId: number;
+	owner: string;
+	name: string;
+	fullName: string;
+}
+
+/**
+ * Reads the lowercased identity of a repository payload. Installation webhooks omit `owner`, so it
+ * falls back to the prefix of `full_name`.
+ */
+export function parseRepoIdentity(repo: AnyRecord): RepoIdentity | null {
+	const repoId = asNumber(repo.id);
+	const fullName = asString(repo.full_name);
+	const name = asString(repo.name);
+	const owner = asString(asRecord(repo.owner)?.login) ?? fullName?.split("/")[0];
+	if (repoId === null || !owner || !name) {
+		return null;
+	}
+	return {
+		repoId,
+		owner: owner.toLowerCase(),
+		name: name.toLowerCase(),
+		fullName: (fullName ?? `${owner}/${name}`).toLowerCase(),
+	};
+}
 
 /** `push` payloads give repository timestamps as Unix seconds; the REST API always uses ISO 8601. */
 export function normalizeRepositoryPayload(repo: AnyRecord): AnyRecord {

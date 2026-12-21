@@ -29,7 +29,7 @@ function hash(text: string): string {
  * Stands in for api.github.com: paginates listings with `Link` headers in GitHub's
  * `/repositories/:id` form, honours `since` and `If-None-Match`, and reports quota.
  */
-export class FakeGitHub {
+export class FakeGitHubApi {
 	readonly requests: LoggedRequest[] = [];
 	remaining = 5000;
 	resetAt = 0;
