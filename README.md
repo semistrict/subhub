@@ -13,14 +13,34 @@ Webhook-subscribed GitHub read-replica cache and drop-in REST API proxy built on
 
 ### Component Decomposition
 
-| Component                | Key / Target                                      | Responsibilities                                                                                                                                            |
-| :----------------------- | :------------------------------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `InstallationDO`         | `inst:<installationId>`                           | Installation metadata, `owner/repo → repoId` (+ rename aliases), org/teams/members, API keys, cached GitHub App installation token                          |
-| `RepoDO`                 | `repo:<installationId>:<repoId>`                  | Repo metadata, issues, PRs, comments, reviews, labels, releases, refs, ETag fallback cache, webhook dedup, alarm-driven backfill & ETag reconciler          |
-| `RepoCiDO`               | `ci:<installationId>:<repoId>`                    | High-churn CI telemetry (`check_suites`, `check_runs`, `workflow_runs`, `workflow_jobs`, `commit_statuses`, `deployments`) + alarm-driven retention pruning |
-| `ARTIFACTS`              | `inst-<installationId>-repo-<repoId>`             | Native Cloudflare Git storage for `/contents`, `/git/trees`, `/git/blobs`, and `/commits` (with automatic ETag fallback)                                    |
-| `WEBHOOK_STREAM` (Basin) | `subhub.github_webhooks_v1` (R2 Iceberg table)    | Managed batched Parquet/Iceberg webhook log for Basin SQL querying, fixture export, and chronological replay                                                |
-| `WEBHOOK_OVERFLOW` (R2)  | `overflow/<instId>/<YYYY>/<MM>/<DD>/<delId>.json` | Overflow storage only for rare `>4.5 MB` GitHub webhooks (Basin `send()` limit is 5 MB; GitHub max is 25 MB)                                                |
+| Component                | Key / Target                                      | Responsibilities                                                                                                                                                    |
+| :----------------------- | :------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `InstallationDO`         | `inst:<installationId>`                           | Installation metadata, `owner/repo → repoId` (+ rename aliases), org/teams/members, API keys, cached GitHub App installation token                                  |
+| `RepoDO`                 | `repo:<installationId>:<repoId>`                  | Repo metadata, issues, PRs, comments, reviews, labels, releases, refs, ETag fallback cache, webhook dedup, alarm-driven backfill, ETag reconciler & Git mirror sync |
+| `RepoCiDO`               | `ci:<installationId>:<repoId>`                    | High-churn CI telemetry (`check_suites`, `check_runs`, `workflow_runs`, `workflow_jobs`, `commit_statuses`, `deployments`) + alarm-driven retention pruning         |
+| `ARTIFACTS`              | `inst-<installationId>-repo-<repoId>`             | Native Cloudflare Git storage for `/contents`, `/git/trees`, `/git/blobs`, and `/commits` (see [Git Mirroring](#git-mirroring))                                     |
+| `WEBHOOK_STREAM` (Basin) | `subhub.github_webhooks_v1` (R2 Iceberg table)    | Managed batched Parquet/Iceberg webhook log for Basin SQL querying, fixture export, and chronological replay                                                        |
+| `WEBHOOK_OVERFLOW` (R2)  | `overflow/<instId>/<YYYY>/<MM>/<DD>/<delId>.json` | Overflow storage only for rare `>4.5 MB` GitHub webhooks (Basin `send()` limit is 5 MB; GitHub max is 25 MB)                                                        |
+
+## Git Mirroring
+
+Each repository is mirrored into Artifacts when the GitHub App is installed, on every `push`, and on demand (`mirror-git` below). Mirrors are deleted when a repository leaves the installation. The App needs **Contents: read** to mirror private repositories.
+
+- **Seeding** — `ARTIFACTS.import()` copies public repositories. It accepts neither credentials nor private repositories, copies only the default branch, and cannot refresh an existing repo.
+- **Relay** — everything else (private repositories, other branches, tags, every update) streams from GitHub's `git-upload-pack` straight into the mirror's `git-receive-pack`, holding only the objects the mirror lacks. Packs are never buffered or parsed.
+- **Freshness** — branch and tag names are resolved to a SHA in `RepoDO`, and Artifacts is only ever read by SHA. A mirror that is absent, importing, or behind a push therefore misses, and the request falls back to the ETag cache.
+- **State** — `RepoDO`'s `git_mirror` table holds the status, last synced SHA, retries (exponential backoff), and last error. The `status` endpoint shows it as `repo.gitMirror`.
+
+`x-subhub-cache: ARTIFACTS` marks a response served from the mirror. These requests always go to GitHub, because the mirror cannot reproduce its answer:
+
+- `/contents` for directories, symlinks, submodules, and files over 1 MB
+- `/git/trees?recursive=…`
+- `/commits` with `path`, `author`, `committer`, `since`, or `until`, or once a merge commit appears (Artifacts lists first parents only)
+- any `Accept` other than plain JSON
+
+Mirrored commits have `author: null` and `committer: null` (no GitHub account is known), and mirrored tree entries omit `size`.
+
+**Limit:** Artifacts accepts at most 64 MiB and 50,000 objects per push. A private repository whose first sync exceeds that gets status `too_large` and keeps using the ETag cache; `mirror-git` retries it.
 
 ## Basin Setup (One-Time Provisioning)
 
@@ -78,7 +98,7 @@ cp .dev.vars.example .dev.vars
 pnpm install
 pnpm run db:generate   # regenerate Drizzle SQLite DO migrations after schema changes
 pnpm run typecheck     # generate cf Worker types + TypeScript check
-pnpm test              # run Workers runtime + SQLite DO tests
+pnpm test              # run Workers runtime + SQLite DO tests (needs Git >= 2.32 for local Artifacts)
 pnpm run dev           # run locally with `cf dev`
 pnpm run build         # build with `cf build`
 ```
@@ -91,6 +111,7 @@ pnpm run build         # build with `cf build`
 - `GET /_subhub/health`
 - `POST/GET/DELETE /_subhub/installations/:id/keys` — Mint, list, and revoke scoped `sh_live_...` API keys
 - `POST /_subhub/installations/:id/repos/:owner/:repo/sync` — Trigger immediate DO alarm backfill/reconciliation
-- `GET /_subhub/installations/:id/repos/:owner/:repo/status` — Inspect `RepoDO` + `RepoCiDO` SQLite counts and sync state
+- `POST /_subhub/installations/:id/repos/:owner/:repo/mirror-git` — Sync the Artifacts Git mirror now, resetting any backoff
+- `GET /_subhub/installations/:id/repos/:owner/:repo/status` — Inspect `RepoDO` + `RepoCiDO` SQLite counts, sync state, and Git mirror state
 - `GET /_subhub/webhooks` — Query archived Iceberg webhooks via Basin SQL (`installationId`, `repoId`, `repo`, `event`, `deliveryId`, `sinceMs`, `untilMs`, `includeBody`, `limit`)
 - `POST /_subhub/webhooks/replay` — Replay archived webhooks chronologically from Basin SQL (or inline `records` fixtures) through DO RPC ingestion (`force?: boolean`)

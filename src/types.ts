@@ -1,3 +1,5 @@
+import type { GitMirrorStatus } from "./db/repo.schema.ts";
+
 export type ApiKeyScope = "read" | "write" | "admin";
 
 export interface AuthContext {
@@ -101,6 +103,18 @@ export interface BasinWebhookQueryResult {
 	metrics: BasinSqlMetrics | null;
 }
 
+export interface GitMirrorSnapshot {
+	status: GitMirrorStatus;
+	/** Default-branch commit that the mirror held after its last successful sync. */
+	lastSyncedSha: string | null;
+	lastSyncedAt: number | null;
+	/** Whether the default branch has moved since then; such reads fall back to GitHub. */
+	stale: boolean;
+	attempts: number;
+	nextAttemptAt: number | null;
+	lastError: string | null;
+}
+
 export interface RepoStatusSnapshot {
 	installationId: number;
 	repoId: number;
@@ -110,6 +124,8 @@ export interface RepoStatusSnapshot {
 	lastReconciledAt: number | null;
 	rateLimitRemaining: number | null;
 	rateLimitResetAt: number | null;
+	/** Null until a mirror is requested. */
+	gitMirror: GitMirrorSnapshot | null;
 	counts: {
 		issues: number;
 		pullRequests: number;

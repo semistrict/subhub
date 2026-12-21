@@ -29,6 +29,23 @@ function expectAbout(actual: number | null, expectedMs: number): void {
 }
 
 describe("RepoDO alarm", () => {
+	// The Git mirror shares this alarm; without its pending sync only the reconciler is scheduled.
+	beforeEach(() =>
+		runInDurableObject(repo.repoStub, (_instance, state) => {
+			state.storage.sql.exec("DELETE FROM git_mirror");
+		}),
+	);
+
+	/** Fires the alarm as if the time the reconciler is waiting for had come. */
+	const runReconcileAlarm = async (): Promise<boolean> => {
+		await runInDurableObject(repo.repoStub, (_instance, state) => {
+			state.storage.sql.exec(
+				"UPDATE repo_state SET reconcile_due_at = 0 WHERE reconcile_due_at IS NOT NULL",
+			);
+		});
+		return runDurableObjectAlarm(repo.repoStub);
+	};
+
 	/** Gives RepoDO a cached upstream token, as if InstallationDO had issued it. */
 	const setToken = (): Promise<void> =>
 		runInDurableObject(repo.repoStub, (_instance, state) => {
@@ -78,7 +95,7 @@ describe("RepoDO alarm", () => {
 		});
 
 		await repo.repoStub.scheduleSync(60_000);
-		expect(await runDurableObjectAlarm(repo.repoStub)).toBe(true);
+		expect(await runReconcileAlarm()).toBe(true);
 
 		expect(calls.map((c) => c.headers.get("authorization"))).toEqual([
 			"Bearer ghs_test",
@@ -92,7 +109,7 @@ describe("RepoDO alarm", () => {
 		expect(status?.lastReconciledAt).not.toBeNull();
 		expectAbout(await untilAlarm(repo.repoStub), RECONCILE_MS);
 
-		await runDurableObjectAlarm(repo.repoStub);
+		await runReconcileAlarm();
 		expect(calls[2].headers.get("if-none-match")).toBe('"r1"');
 		expect(await repo.read("")).toMatchObject({ description: "Synced" });
 		expect((await repo.repoStub.getStatus())?.backfillStatus).toBe("synced");
@@ -103,13 +120,13 @@ describe("RepoDO alarm", () => {
 		const calls = mockGitHub(() => Response.json([]));
 		await repo.repoStub.recordRateLimit(499, Date.now() + 10 * MINUTE_MS);
 		await repo.repoStub.scheduleSync(60_000);
-		await runDurableObjectAlarm(repo.repoStub);
+		await runReconcileAlarm();
 		expect(calls).toHaveLength(0);
 		expect(await untilAlarm(repo.repoStub)).toBeGreaterThan(10 * MINUTE_MS);
 
 		// Once the window has reset, the stale count must not hold sync back any longer
 		await repo.repoStub.recordRateLimit(0, Date.now() - 1_000);
-		await runDurableObjectAlarm(repo.repoStub);
+		await runReconcileAlarm();
 		expect(calls).toHaveLength(2);
 		expect((await repo.repoStub.getStatus())?.backfillStatus).toBe("synced");
 	});
@@ -129,7 +146,7 @@ describe("RepoDO alarm", () => {
 			Response.json({ message: "slow down" }, { status: 403, headers: { "retry-after": "120" } }),
 		);
 		await repo.repoStub.scheduleSync(60_000);
-		await runDurableObjectAlarm(repo.repoStub);
+		await runReconcileAlarm();
 		expect(await repo.repoStub.getStatus()).toMatchObject({
 			backfillStatus: "error",
 			lastReconciledAt: null,
@@ -138,7 +155,7 @@ describe("RepoDO alarm", () => {
 
 		const logged = vi.spyOn(console, "error").mockImplementation(() => {});
 		mockGitHub(() => Promise.reject(new Error("connection reset")));
-		await runDurableObjectAlarm(repo.repoStub);
+		await runReconcileAlarm();
 		expect(logged).toHaveBeenCalledOnce();
 		expect((await repo.repoStub.getStatus())?.backfillStatus).toBe("error");
 		expectAbout(await untilAlarm(repo.repoStub), RECONCILE_MS);
@@ -147,7 +164,7 @@ describe("RepoDO alarm", () => {
 	it("keeps checking for credentials when it has none", async () => {
 		const calls = mockGitHub(() => Response.json({}));
 		await repo.repoStub.scheduleSync(60_000);
-		await runDurableObjectAlarm(repo.repoStub);
+		await runReconcileAlarm();
 		expect(calls).toHaveLength(0);
 		expect((await repo.repoStub.getStatus())?.backfillStatus).toBe("awaiting_credentials");
 		expectAbout(await untilAlarm(repo.repoStub), RECONCILE_MS);

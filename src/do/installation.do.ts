@@ -5,8 +5,12 @@ import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import installationMigrations from "../../drizzle/installation/migrations.js";
 import * as schema from "../db/installation.schema.ts";
 import { buildApiKeyToken, sha256Hex, signGitHubAppJwt } from "../lib/crypto.ts";
-import { callUpstreamGitHub, normalizeRepositoryPayload } from "../lib/github.ts";
-import { type AnyRecord, asNumber, asRecord, asString } from "../lib/json.ts";
+import {
+	callUpstreamGitHub,
+	normalizeRepositoryPayload,
+	parseRepoIdentity,
+} from "../lib/github.ts";
+import { type AnyRecord, asNumber, asRecord, asRecords, asString } from "../lib/json.ts";
 import type {
 	ApiKeyScope,
 	ApiKeySummary,
@@ -15,29 +19,6 @@ import type {
 	RepoResolution,
 	WebhookAck,
 } from "../types.ts";
-
-function parseRepoNames(repo: AnyRecord): {
-	repoId: number;
-	owner: string;
-	name: string;
-	fullName: string;
-} | null {
-	const repoId = asNumber(repo.id);
-	const fullNameRaw = asString(repo.full_name);
-	const nameRaw = asString(repo.name);
-	const ownerObj = asRecord(repo.owner);
-	const ownerRaw = asString(ownerObj?.login) ?? (fullNameRaw ? fullNameRaw.split("/")[0] : null);
-	if (repoId === null || !ownerRaw || !nameRaw) {
-		return null;
-	}
-	const fullName = (fullNameRaw ?? `${ownerRaw}/${nameRaw}`).toLowerCase();
-	return {
-		repoId,
-		owner: ownerRaw.toLowerCase(),
-		name: nameRaw.toLowerCase(),
-		fullName,
-	};
-}
 
 export class InstallationDO extends DurableObject<Env> {
 	private readonly db: DrizzleSqliteDODatabase<typeof schema>;
@@ -277,7 +258,7 @@ export class InstallationDO extends DurableObject<Env> {
 	}
 
 	private upsertRepositoryRecord(repoPayload: AnyRecord): RepoResolution | null {
-		const parsed = parseRepoNames(repoPayload);
+		const parsed = parseRepoIdentity(repoPayload);
 		if (!parsed) {
 			return null;
 		}
@@ -512,27 +493,23 @@ export class InstallationDO extends DurableObject<Env> {
 					.run();
 			}
 
-			const repos = Array.isArray(payload.repositories) ? payload.repositories : [];
-			for (const entry of repos) {
-				const rec = asRecord(entry);
-				if (rec) {
-					this.upsertRepositoryRecord(rec);
+			if (action === "deleted") {
+				this.db
+					.update(schema.repositories)
+					.set({ removedAt: now, updatedAt: now })
+					.where(isNull(schema.repositories.removedAt))
+					.run();
+			} else {
+				for (const repo of asRecords(payload.repositories)) {
+					this.upsertRepositoryRecord(repo);
 				}
 			}
 		} else if (event === "installation_repositories") {
-			const added = Array.isArray(payload.repositories_added) ? payload.repositories_added : [];
-			for (const entry of added) {
-				const rec = asRecord(entry);
-				if (rec) {
-					this.upsertRepositoryRecord(rec);
-				}
+			for (const repo of asRecords(payload.repositories_added)) {
+				this.upsertRepositoryRecord(repo);
 			}
-			const removed = Array.isArray(payload.repositories_removed)
-				? payload.repositories_removed
-				: [];
-			for (const entry of removed) {
-				const rec = asRecord(entry);
-				const repoId = asNumber(rec?.id);
+			for (const repo of asRecords(payload.repositories_removed)) {
+				const repoId = asNumber(repo.id);
 				if (repoId !== null) {
 					this.db
 						.update(schema.repositories)

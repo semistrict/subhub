@@ -6,6 +6,8 @@ import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import repoMigrations from "../../drizzle/repo/migrations.js";
 import * as schema from "../db/repo.schema.ts";
 import { installationDoName } from "../lib/auth.ts";
+import { artifactRepoName } from "../lib/git-mirror.ts";
+import { basicAuthorization, type GitRefListing } from "../lib/git-protocol.ts";
 import {
 	callUpstreamGitHub,
 	normalizeRepositoryPayload,
@@ -14,9 +16,20 @@ import {
 } from "../lib/github.ts";
 import { type AnyRecord, asNumber, asRecord, asString } from "../lib/json.ts";
 import { pickSharedIssueFields, resolveWriteThrough } from "../lib/write-through.ts";
-import type { CachedHttpResponse, GitRefObject, RepoStatusSnapshot, WebhookAck } from "../types.ts";
+import type {
+	CachedHttpResponse,
+	GitMirrorSnapshot,
+	GitRefObject,
+	RepoStatusSnapshot,
+	WebhookAck,
+} from "../types.ts";
+import { GitMirrorTracker } from "./git-mirror-tracker.ts";
 
 const RECONCILE_INTERVAL_MS = 15 * 60_000;
+/** Lets a burst of pushes share one mirror sync. */
+const PUSH_SYNC_DELAY_MS = 1_000;
+
+type RepoState = typeof schema.repoState.$inferSelect;
 
 function extractLabelNames(value: unknown): string[] {
 	if (!Array.isArray(value)) {
@@ -61,10 +74,12 @@ function isNewerOrEqual(incomingUpdatedAt: string, existingUpdatedAt: string | u
 
 export class RepoDO extends DurableObject<Env> {
 	private readonly db: DrizzleSqliteDODatabase<typeof schema>;
+	private readonly gitMirror: GitMirrorTracker;
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
 		this.db = drizzle(ctx.storage, { schema });
+		this.gitMirror = new GitMirrorTracker(this.db, env.ARTIFACTS);
 		void ctx.blockConcurrencyWhile(async () => {
 			await migrate(this.db, repoMigrations);
 		});
@@ -432,15 +447,16 @@ export class RepoDO extends DurableObject<Env> {
 	private upsertRefRow(
 		ref: string,
 		sha: string,
-		extra?: { protected?: boolean; payload?: AnyRecord },
+		extra?: { protected?: boolean; payload?: AnyRecord; objectType?: string },
 	): void {
 		const now = Date.now();
 		const name = ref.replace(/^refs\/heads\//, "").replace(/^refs\/tags\//, "");
+		const objectType = extra?.objectType ?? "commit";
 		const payload: AnyRecord = extra?.payload ?? {
 			ref,
 			name,
 			commit: { sha },
-			object: { sha, type: "commit" },
+			object: { sha, type: objectType },
 			protected: extra?.protected ?? false,
 		};
 		this.db
@@ -448,7 +464,7 @@ export class RepoDO extends DurableObject<Env> {
 			.values({
 				ref,
 				sha,
-				objectType: "commit",
+				objectType,
 				isProtected: extra?.protected ?? false,
 				payloadJson: JSON.stringify(payload),
 				updatedAt: now,
@@ -457,12 +473,46 @@ export class RepoDO extends DurableObject<Env> {
 				target: schema.gitRefs.ref,
 				set: {
 					sha,
+					objectType,
 					isProtected: extra?.protected ?? false,
 					payloadJson: JSON.stringify(payload),
 					updatedAt: now,
 				},
 			})
 			.run();
+	}
+
+	/**
+	 * Adopts the refs GitHub reported at `observedAt`, repairing webhooks that were missed or
+	 * arrived out of order. Refs written by a webhook since then are newer and stay untouched.
+	 */
+	private reconcileRefs(source: GitRefListing, observedAt: number): void {
+		const known = new Map(
+			this.db
+				.select()
+				.from(schema.gitRefs)
+				.all()
+				.map((row) => [row.ref, row]),
+		);
+		for (const [ref, { sha, type }] of source.refs) {
+			const row = known.get(ref);
+			const isCurrent = row?.sha === sha && row.objectType === type;
+			if (!isCurrent && (!row || row.updatedAt < observedAt)) {
+				this.upsertRefRow(ref, sha, { objectType: type, protected: row?.isProtected });
+			}
+		}
+		for (const row of known.values()) {
+			if (!source.refs.has(row.ref) && row.updatedAt < observedAt) {
+				this.db.delete(schema.gitRefs).where(eq(schema.gitRefs.ref, row.ref)).run();
+			}
+		}
+		if (source.defaultBranch) {
+			this.db
+				.update(schema.repoState)
+				.set({ defaultBranch: source.defaultBranch, updatedAt: Date.now() })
+				.where(eq(schema.repoState.id, 1))
+				.run();
+		}
 	}
 
 	async ingestWebhook(deliveryId: string, event: string, payloadJson: string): Promise<WebhookAck> {
@@ -601,6 +651,11 @@ export class RepoDO extends DurableObject<Env> {
 				this.db.delete(schema.httpCache).where(like(schema.httpCache.cacheKey, "/contents%")).run();
 				this.db.delete(schema.httpCache).where(like(schema.httpCache.cacheKey, "/commits%")).run();
 				this.db.delete(schema.httpCache).where(like(schema.httpCache.cacheKey, "/compare%")).run();
+				this.gitMirror.request(PUSH_SYNC_DELAY_MS);
+			}
+		} else if (event === "repository") {
+			if (action === "deleted") {
+				this.gitMirror.requestRemoval();
 			}
 		} else if (event === "delete") {
 			const refType = asString(payload.ref_type);
@@ -616,6 +671,7 @@ export class RepoDO extends DurableObject<Env> {
 			.set({ lastWebhookAt: now, updatedAt: now })
 			.where(eq(schema.repoState.id, 1))
 			.run();
+		await this.armAlarm();
 
 		return { accepted: true, duplicate: false, event, action };
 	}
@@ -977,6 +1033,55 @@ export class RepoDO extends DurableObject<Env> {
 		};
 	}
 
+	/**
+	 * Resolves a branch, tag, or qualified ref name (or, for null, the default branch) to the object
+	 * GitHub last reported for it. Returns null when the ref is unknown here.
+	 */
+	async resolveRefSha(refName: string | null): Promise<string | null> {
+		let name = refName;
+		if (name === null || name === "HEAD") {
+			const state = this.db.select().from(schema.repoState).where(eq(schema.repoState.id, 1)).get();
+			if (!state?.defaultBranch) {
+				return null;
+			}
+			name = `refs/heads/${state.defaultBranch}`;
+		}
+		const candidates = name.startsWith("refs/")
+			? [name]
+			: [`refs/heads/${name}`, `refs/tags/${name}`, `refs/${name}`];
+		for (const candidate of candidates) {
+			const row = this.db
+				.select({ sha: schema.gitRefs.sha })
+				.from(schema.gitRefs)
+				.where(eq(schema.gitRefs.ref, candidate))
+				.get();
+			if (row) {
+				return row.sha;
+			}
+		}
+		return null;
+	}
+
+	/** Schedules a mirror sync. Returns null when no Artifacts namespace is bound. */
+	async requestGitMirror(
+		delayMs: number,
+		opts?: { force?: boolean },
+	): Promise<GitMirrorSnapshot | null> {
+		this.gitMirror.request(delayMs, opts);
+		await this.armAlarm();
+		return this.gitMirrorSnapshot();
+	}
+
+	/** Schedules deletion of the mirror, if there is one. */
+	async removeGitMirror(): Promise<void> {
+		this.gitMirror.requestRemoval();
+		await this.armAlarm();
+	}
+
+	private async gitMirrorSnapshot(): Promise<GitMirrorSnapshot | null> {
+		return this.gitMirror.snapshot(await this.resolveRefSha(null));
+	}
+
 	async getHttpCache(cacheKey: string): Promise<CachedHttpResponse | null> {
 		const row = this.db
 			.select()
@@ -1092,11 +1197,26 @@ export class RepoDO extends DurableObject<Env> {
 		const scheduledAt = Date.now() + Math.max(0, delayMs);
 		this.db
 			.update(schema.repoState)
-			.set({ backfillStatus: "scheduled", updatedAt: Date.now() })
+			.set({
+				backfillStatus: "scheduled",
+				reconcileDueAt: scheduledAt,
+				updatedAt: Date.now(),
+			})
 			.where(eq(schema.repoState.id, 1))
 			.run();
-		await this.ctx.storage.setAlarm(scheduledAt);
+		await this.armAlarm();
 		return { scheduledAt };
+	}
+
+	/** Points the object's single alarm at whichever background job is due first. */
+	private async armAlarm(): Promise<void> {
+		const state = this.db.select().from(schema.repoState).where(eq(schema.repoState.id, 1)).get();
+		const dueTimes = [state?.reconcileDueAt, this.gitMirror.dueAt].filter((due) => due != null);
+		if (dueTimes.length > 0) {
+			await this.ctx.storage.setAlarm(Math.min(...dueTimes));
+		} else {
+			await this.ctx.storage.deleteAlarm();
+		}
 	}
 
 	async getStatus(): Promise<RepoStatusSnapshot | null> {
@@ -1119,6 +1239,7 @@ export class RepoDO extends DurableObject<Env> {
 			lastReconciledAt: state.lastReconciledAt,
 			rateLimitRemaining: state.rateLimitRemaining,
 			rateLimitResetAt: state.rateLimitResetAt,
+			gitMirror: await this.gitMirrorSnapshot(),
 			counts: {
 				issues: countOf(schema.issues),
 				pullRequests: countOf(schema.pullRequests),
@@ -1132,19 +1253,52 @@ export class RepoDO extends DurableObject<Env> {
 		};
 	}
 
-	async alarm(): Promise<void> {
+	override async alarm(): Promise<void> {
 		const state = this.db.select().from(schema.repoState).where(eq(schema.repoState.id, 1)).get();
 		if (!state) {
 			return;
 		}
+		const now = Date.now();
+		const isDue = (due: number | null): boolean => due !== null && due <= now;
+		if (isDue(this.gitMirror.dueAt)) {
+			await this.runGitMirror(state);
+		}
+		if (isDue(state.reconcileDueAt)) {
+			await this.reconcileFromGitHub(state);
+		}
+		await this.armAlarm();
+	}
 
+	private async runGitMirror(state: RepoState): Promise<void> {
+		await this.gitMirror.run({
+			name: artifactRepoName(state.installationId, state.repoId),
+			loadSource: async () => {
+				const token = await this.getCachedUpstreamToken();
+				return {
+					url: `${this.env.GITHUB_GIT_ORIGIN}/${state.fullName}.git`,
+					authorization: token ? basicAuthorization("x-access-token", token) : null,
+				};
+			},
+			onSynced: (source, startedAt) => this.reconcileRefs(source, startedAt),
+		});
+	}
+
+	private setReconcileDueAt(reconcileDueAt: number): void {
+		this.db
+			.update(schema.repoState)
+			.set({ reconcileDueAt })
+			.where(eq(schema.repoState.id, 1))
+			.run();
+	}
+
+	private async reconcileFromGitHub(state: RepoState): Promise<void> {
 		const backoffMs = shouldBackoffBackgroundSync(
 			state.rateLimitRemaining,
 			state.rateLimitResetAt,
 			state.repoId,
 		);
 		if (backoffMs !== null) {
-			await this.ctx.storage.setAlarm(Date.now() + backoffMs);
+			this.setReconcileDueAt(Date.now() + backoffMs);
 			return;
 		}
 
@@ -1152,7 +1306,7 @@ export class RepoDO extends DurableObject<Env> {
 		if (!token) {
 			// Credentials may be absent or just temporarily refused, so keep the reconciler alive
 			this.setBackfillStatus("awaiting_credentials");
-			await this.ctx.storage.setAlarm(Date.now() + RECONCILE_INTERVAL_MS);
+			this.setReconcileDueAt(Date.now() + RECONCILE_INTERVAL_MS);
 			return;
 		}
 
@@ -1164,12 +1318,12 @@ export class RepoDO extends DurableObject<Env> {
 			// An alarm that keeps throwing is dropped after a few retries, which would end reconciliation
 			console.error(`Reconciling ${state.fullName} failed`, err);
 			this.setBackfillStatus("error");
-			await this.ctx.storage.setAlarm(Date.now() + RECONCILE_INTERVAL_MS);
+			this.setReconcileDueAt(Date.now() + RECONCILE_INTERVAL_MS);
 			return;
 		}
 		if (failure) {
 			this.setBackfillStatus("error");
-			await this.ctx.storage.setAlarm(
+			this.setReconcileDueAt(
 				Date.now() + (failure.rateLimit.retryAfterMs ?? RECONCILE_INTERVAL_MS),
 			);
 			return;
@@ -1181,7 +1335,7 @@ export class RepoDO extends DurableObject<Env> {
 			.set({ backfillStatus: "synced", lastReconciledAt: now, updatedAt: now })
 			.where(eq(schema.repoState.id, 1))
 			.run();
-		await this.ctx.storage.setAlarm(now + RECONCILE_INTERVAL_MS);
+		this.setReconcileDueAt(now + RECONCILE_INTERVAL_MS);
 	}
 
 	private setBackfillStatus(backfillStatus: string): void {
@@ -1193,10 +1347,7 @@ export class RepoDO extends DurableObject<Env> {
 	}
 
 	/** Pulls repo metadata and recently updated issues; returns the upstream response that failed, if any. */
-	private async reconcile(
-		state: typeof schema.repoState.$inferSelect,
-		token: string,
-	): Promise<UpstreamGitHubResponse | null> {
+	private async reconcile(state: RepoState, token: string): Promise<UpstreamGitHubResponse | null> {
 		const repoRes = await callUpstreamGitHub({
 			origin: this.env.GITHUB_API_ORIGIN,
 			method: "GET",

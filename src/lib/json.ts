@@ -6,6 +6,10 @@ export function asRecord(value: unknown): AnyRecord | null {
 		: null;
 }
 
+export function asRecords(value: unknown): AnyRecord[] {
+	return Array.isArray(value) ? value.map(asRecord).filter((item) => item !== null) : [];
+}
+
 export function asString(value: unknown): string | null {
 	return typeof value === "string" ? value : null;
 }
