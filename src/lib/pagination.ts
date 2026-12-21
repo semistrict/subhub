@@ -1,0 +1,117 @@
+export interface PaginationParams {
+	page: number;
+	perPage: number;
+	offset: number;
+}
+
+export function parsePagination(url: URL, defaultPerPage = 30, maxPerPage = 100): PaginationParams {
+	const rawPage = Number(url.searchParams.get("page") ?? "1");
+	const rawPerPage = Number(url.searchParams.get("per_page") ?? String(defaultPerPage));
+
+	const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
+	const perPage =
+		Number.isFinite(rawPerPage) && rawPerPage >= 1
+			? Math.min(Math.floor(rawPerPage), maxPerPage)
+			: defaultPerPage;
+
+	return {
+		page,
+		perPage,
+		offset: (page - 1) * perPage,
+	};
+}
+
+export function buildLinkHeader(
+	url: URL,
+	page: number,
+	perPage: number,
+	totalCount: number,
+): string | null {
+	const lastPage = Math.max(1, Math.ceil(totalCount / perPage));
+	if (lastPage <= 1) {
+		return null;
+	}
+
+	const links: string[] = [];
+	const makeUrl = (targetPage: number): string => {
+		const next = new URL(url.toString());
+		next.searchParams.set("page", String(targetPage));
+		next.searchParams.set("per_page", String(perPage));
+		return next.toString();
+	};
+
+	if (page > 1) {
+		links.push(`<${makeUrl(page - 1)}>; rel="prev"`);
+		links.push(`<${makeUrl(1)}>; rel="first"`);
+	}
+	if (page < lastPage) {
+		links.push(`<${makeUrl(page + 1)}>; rel="next"`);
+		links.push(`<${makeUrl(lastPage)}>; rel="last"`);
+	}
+
+	return links.length > 0 ? links.join(", ") : null;
+}
+
+export type CacheStatus = "HIT" | "MISS" | "REVALIDATED" | "WRITE_THROUGH" | "PROXY" | "ARTIFACTS";
+
+export function jsonArrayBody(itemsJson: string[]): string {
+	return `[${itemsJson.join(",")}]`;
+}
+
+export function githubRawJsonResponse(
+	jsonBody: string,
+	opts?: {
+		status?: number;
+		cacheStatus?: CacheStatus;
+		link?: string | null;
+		etag?: string | null;
+		extraHeaders?: Record<string, string>;
+	},
+): Response {
+	const headers = new Headers({
+		"content-type": "application/json; charset=utf-8",
+		"x-github-media-type": "github.v3; format=json",
+		"x-ratelimit-limit": "999999",
+		"x-ratelimit-remaining": "999999",
+		"x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 3600),
+		"x-subhub-cache": opts?.cacheStatus ?? "HIT",
+	});
+	if (opts?.link) {
+		headers.set("link", opts.link);
+	}
+	if (opts?.etag) {
+		headers.set("etag", opts.etag);
+	}
+	if (opts?.extraHeaders) {
+		for (const [k, v] of Object.entries(opts.extraHeaders)) {
+			headers.set(k, v);
+		}
+	}
+	return new Response(jsonBody, {
+		status: opts?.status ?? 200,
+		headers,
+	});
+}
+
+export function githubJsonResponse(
+	data: unknown,
+	opts?: {
+		status?: number;
+		cacheStatus?: CacheStatus;
+		link?: string | null;
+		etag?: string | null;
+		extraHeaders?: Record<string, string>;
+	},
+): Response {
+	return githubRawJsonResponse(JSON.stringify(data), opts);
+}
+
+export function githubErrorResponse(status: number, message: string): Response {
+	return githubJsonResponse(
+		{
+			message,
+			documentation_url: "https://docs.github.com/rest",
+		},
+		{ status, cacheStatus: "HIT" },
+	);
+}

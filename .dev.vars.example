@@ -1,0 +1,7 @@
+# Local secrets for `cf dev` (copy to `.dev.vars`, which is gitignored)
+GITHUB_APP_ID=123456
+GITHUB_APP_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----"
+GITHUB_WEBHOOK_SECRET=replace-with-github-webhook-secret
+SUBHUB_ADMIN_SECRET=replace-with-admin-secret
+BASIN_ACCOUNT_ID=replace-with-cloudflare-account-id
+BASIN_SQL_TOKEN=replace-with-basin-sql-r2-token

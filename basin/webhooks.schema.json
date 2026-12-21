@@ -1,0 +1,16 @@
+{
+	"fields": [
+		{ "name": "delivery_id", "type": "string", "required": true },
+		{ "name": "event", "type": "string", "required": true },
+		{ "name": "action", "type": "string", "required": false },
+		{ "name": "received_at_ms", "type": "int64", "required": true },
+		{ "name": "installation_id", "type": "int64", "required": false },
+		{ "name": "repo_id", "type": "int64", "required": false },
+		{ "name": "repo_full_name", "type": "string", "required": false },
+		{ "name": "signature_256", "type": "string", "required": false },
+		{ "name": "headers_json", "type": "string", "required": true },
+		{ "name": "raw_body", "type": "string", "required": false },
+		{ "name": "overflow_r2_key", "type": "string", "required": false },
+		{ "name": "payload_bytes", "type": "int32", "required": true }
+	]
+}
